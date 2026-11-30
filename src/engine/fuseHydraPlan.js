@@ -109,9 +109,9 @@ function valueLiteral(value, input, temp, bindings, bindingTypes) {
   }
   if (Array.isArray(resolved)) {
     if (!/^vec[234]$/.test(type)) throw new Error(`Unsupported Hydra input type '${type}'`)
-    return `${type}(${resolved.map(item => valueLiteral(
+    return `${type}(${resolved.map((item, index) => valueLiteral(
       item,
-      { type: 'float', name: input.name },
+      { type: 'float', name: `${input.name}_${index}`, min: input.min, max: input.max },
       temp,
       bindings,
       bindingTypes
@@ -259,7 +259,7 @@ void main() {
   fragColor = _hydra_node_${finalTemp}(_st);
 }
 `
-  return { glsl, uniformBindings }
+  return { glsl, uniformBindings, bindingTypes }
 }
 
 export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
@@ -338,7 +338,8 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
         // engine's bind group declares every pass-input pair.
         override.wgsl = translateFusedProgram(fused.glsl, {
           textureInputs: hydraPassTextureInputs(final.effect),
-          uniformNames: Object.keys(fused.uniformBindings)
+          uniformNames: Object.keys(fused.uniformBindings),
+          uniformTypes: fused.bindingTypes
         })
       } catch (_) {
         // A translation failure leaves the GLSL override untouched; the

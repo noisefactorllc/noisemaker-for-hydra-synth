@@ -2402,3 +2402,30 @@ test('overlapping compileWithHydraParity calls restore original createSurfaces i
   }
 })
 
+test('fused vec4 dynamic inputs create unique component uniform names and vec4f WGSL Params members', () => {
+  const osc1 = { type: 'Oscillator', min: 0.1, max: 0.4, speed: 1 }
+  const osc2 = { type: 'Oscillator', min: 0.6, max: 0.9, speed: 2 }
+
+  // 1. Dynamic array elements on vec4 scale get distinct component-indexed uniform names.
+  const arrayCompiled = compiledPlan([
+    { op: 'hydra.gradient', args: {}, from: null, temp: 0 },
+    { op: 'hydra.sum', args: { scale: [osc1, osc2, 1, 1] }, from: 0, temp: 1 }
+  ])
+  const arrayOut = buildHydraShaderOverrides(arrayCompiled)
+  const arrBindings = arrayOut.uniformBindings[1]
+  assert.equal(arrBindings.hydra_1_scale_0?.value, osc1, 'component 0 dynamic binding must not be overwritten')
+  assert.equal(arrBindings.hydra_1_scale_1?.value, osc2, 'component 1 dynamic binding must have its own name')
+  assert.match(arrayOut.shaderOverrides[1].sum.glsl, /vec4\(hydra_1_scale_0, hydra_1_scale_1, 1\.0, 1\.0\)/)
+  assert.match(arrayOut.shaderOverrides[1].sum.wgsl, /hydra_1_scale_0:\s*f32,/)
+  assert.match(arrayOut.shaderOverrides[1].sum.wgsl, /hydra_1_scale_1:\s*f32,/)
+
+  // 2. Single dynamic vec4 value declares vec4f in WGSL Params matching _hydra_sum's vec4f parameter.
+  const vecCompiled = compiledPlan([
+    { op: 'hydra.gradient', args: {}, from: null, temp: 0 },
+    { op: 'hydra.sum', args: { scale: osc1 }, from: 0, temp: 1 }
+  ])
+  const vecOut = buildHydraShaderOverrides(vecCompiled)
+  assert.match(vecOut.shaderOverrides[1].sum.glsl, /uniform vec4 hydra_1_scale;/)
+  assert.match(vecOut.shaderOverrides[1].sum.wgsl, /hydra_1_scale:\s*vec4f,/)
+})
+

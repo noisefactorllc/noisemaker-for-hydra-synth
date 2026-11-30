@@ -515,7 +515,7 @@ export function dedupeRepeatedFunctions(text) {
   return out.join('\n')
 }
 
-export function translateFusedProgram(fusedGlsl, { textureInputs, uniformNames }) {
+export function translateFusedProgram(fusedGlsl, { textureInputs, uniformNames, uniformTypes = {} }) {
   // Fail loud on dynamic uniform names the engine's WGSL byte-layout parser
   // cannot pack: parseWgslStructByteLayout skips Params members whose name
   // starts with `_` or `pad` (case-insensitive) as padding, so such a uniform
@@ -529,7 +529,7 @@ export function translateFusedProgram(fusedGlsl, { textureInputs, uniformNames }
   }
   const uniforms = []
   for (const name of uniformNames || []) {
-    uniforms.push({ name, wgsl: 'f32' })
+    uniforms.push({ name, wgsl: glslTypeToWgsl(uniformTypes[name] || 'float') })
   }
   uniforms.push({ name: 'resolution', wgsl: 'vec2f' })
   uniforms.push({ name: 'time', wgsl: 'f32' })
