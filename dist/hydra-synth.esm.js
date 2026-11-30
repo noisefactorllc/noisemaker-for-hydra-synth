@@ -1521,7 +1521,7 @@ function dedupeRepeatedFunctions(text) {
   }
   return out.join("\n");
 }
-function translateFusedProgram(fusedGlsl, { textureInputs, uniformNames }) {
+function translateFusedProgram(fusedGlsl, { textureInputs, uniformNames, uniformTypes = {} }) {
   for (const name of uniformNames || []) {
     if (/^(?:_|pad)/i.test(name)) {
       throw new Error(`fused WGSL translation: dynamic uniform '${name}' would be unpacked as struct padding by the engine's parseWgslStructByteLayout`);
@@ -1529,7 +1529,7 @@ function translateFusedProgram(fusedGlsl, { textureInputs, uniformNames }) {
   }
   const uniforms = [];
   for (const name of uniformNames || []) {
-    uniforms.push({ name, wgsl: "f32" });
+    uniforms.push({ name, wgsl: glslTypeToWgsl(uniformTypes[name] || "float") });
   }
   uniforms.push({ name: "resolution", wgsl: "vec2f" });
   uniforms.push({ name: "time", wgsl: "f32" });
@@ -1988,9 +1988,9 @@ function valueLiteral(value, input, temp, bindings, bindingTypes) {
   }
   if (Array.isArray(resolved)) {
     if (!/^vec[234]$/.test(type)) throw new Error(`Unsupported Hydra input type '${type}'`);
-    return `${type}(${resolved.map((item) => valueLiteral(
+    return `${type}(${resolved.map((item, index) => valueLiteral(
       item,
-      { type: "float", name: input.name },
+      { type: "float", name: `${input.name}_${index}`, min: input.min, max: input.max },
       temp,
       bindings,
       bindingTypes
@@ -2113,7 +2113,7 @@ void main() {
   fragColor = _hydra_node_${finalTemp}(_st);
 }
 `;
-  return { glsl, uniformBindings };
+  return { glsl, uniformBindings, bindingTypes };
 }
 function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
   const shaderOverrides = {};
@@ -2167,7 +2167,8 @@ function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
       try {
         override.wgsl = translateFusedProgram(fused.glsl, {
           textureInputs: hydraPassTextureInputs(final.effect),
-          uniformNames: Object.keys(fused.uniformBindings)
+          uniformNames: Object.keys(fused.uniformBindings),
+          uniformTypes: fused.bindingTypes
         });
       } catch (_) {
       }
