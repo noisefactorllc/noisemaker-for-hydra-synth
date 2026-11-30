@@ -1090,16 +1090,24 @@ var DEFAULT_CDN = "https://shaders.noisedeck.app/1";
 var _engineModule = null;
 var _engineCDN = null;
 var _enginePromise = null;
+function cdnMismatchError(activeCdn, requestedCdn) {
+  return new Error(
+    `loadEngine: already loaded from ${activeCdn}; cannot reload from ${requestedCdn}. The engine is a singleton; use a fresh page to switch.`
+  );
+}
 async function loadEngine(cdn = DEFAULT_CDN) {
   if (_engineModule) {
     if (_engineCDN !== cdn) {
-      throw new Error(
-        `loadEngine: already loaded from ${_engineCDN}; cannot reload from ${cdn}. The engine is a singleton; use a fresh page to switch.`
-      );
+      throw cdnMismatchError(_engineCDN, cdn);
     }
     return _engineModule;
   }
-  if (_enginePromise) return _enginePromise;
+  if (_enginePromise) {
+    if (_engineCDN !== cdn) {
+      throw cdnMismatchError(_engineCDN, cdn);
+    }
+    return _enginePromise;
+  }
   const url = `${cdn}/noisemaker-shaders-core.esm.min.js`;
   _engineCDN = cdn;
   _enginePromise = import(url).then((mod) => {
