@@ -166,3 +166,29 @@ test('rendererFromDom passes the unavailable value through so the parity entrypo
   )
   assert.equal(rendererFromDom(withUnavailable), 'unavailable')
 })
+
+test('scripts/test.mjs shares strict sweep accounting and rejects unreported FAIL/THROW lines and short per-case counts', async () => {
+  const { evaluateTestSweep } = await import('../scripts/test.mjs')
+  const ids = deriveSweepCaseIds()
+
+  // Unreported FAIL and THROW lines with only 3 per-case lines but a passing summary line.
+  const bogusDom = [
+    '<html><body><div id="log">',
+    '<div>ok    osc</div>',
+    '<div>FAIL  osc  maxDelta=42</div>',
+    '<div>THROW voronoi ReferenceError</div>',
+    `<div>=== ${TOTAL} ok, 0 fail / ${TOTAL} total ===</div>`,
+    '</div><script></script></body></html>'
+  ].join('')
+  const failed = evaluateTestSweep(bogusDom, TOTAL, ids)
+  assert.equal(failed.passed, false, 'unreported FAIL/THROW lines with short per-case count must fail scripts/test.mjs accounting')
+  assert.ok(failed.reasons.some(r => r.includes('per-case line count')))
+  assert.ok(failed.reasons.some(r => r.includes('unreported failures')))
+
+  // Complete exact sweep passes.
+  const validLines = [...ids.map(id => `ok    ${id}`), `=== ${ids.length} ok, 0 fail / ${ids.length} total ===`]
+  const validDom = `<html><body><div id="log"><div>${validLines.join('</div><div>')}</div></div><script></script></body></html>`
+  const okResult = evaluateTestSweep(validDom, ids.length, ids)
+  assert.equal(okResult.passed, true)
+  assert.deepEqual(okResult.reasons, [])
+})
