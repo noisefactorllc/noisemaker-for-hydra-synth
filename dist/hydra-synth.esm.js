@@ -1912,6 +1912,7 @@ var EFFECTS = new Map(
 );
 var INSTALLED = Symbol("hydraCompilerInstalled");
 var PROMOTED_SURFACES = /* @__PURE__ */ new WeakMap();
+var CREATE_SURFACES_WRAPPERS = /* @__PURE__ */ new WeakMap();
 var surfaceBackupIndex = 0;
 var HYDRA_SURFACE_SPEC = Object.freeze({
   width: "screen",
@@ -2401,24 +2402,45 @@ function installHydraCompiler(engine) {
           throw error;
         }
       }
-      const origCreateSurfaces = existingPipeline.createSurfaces;
-      if (typeof origCreateSurfaces === "function") {
-        const hadOwnProperty = Object.prototype.hasOwnProperty.call(existingPipeline, "createSurfaces");
-        const createSurfacesWithHydraParity = function() {
-          if (this.graph?.textures) {
-            for (const [surface, spec] of current) {
-              this.graph.textures.set(`global_${surface}`, spec);
+      if (typeof existingPipeline.createSurfaces === "function") {
+        let wrapperState = CREATE_SURFACES_WRAPPERS.get(existingPipeline);
+        if (!wrapperState) {
+          const origCreateSurfaces = existingPipeline.createSurfaces;
+          const hadOwnProperty = Object.prototype.hasOwnProperty.call(existingPipeline, "createSurfaces");
+          const activeSpecs = [];
+          const createSurfacesWithHydraParity = function() {
+            if (this.graph?.textures && activeSpecs.length > 0) {
+              const latest = activeSpecs[activeSpecs.length - 1];
+              for (const [surface, spec] of latest) {
+                this.graph.textures.set(`global_${surface}`, spec);
+              }
             }
-          }
-          return origCreateSurfaces.call(this);
-        };
-        existingPipeline.createSurfaces = createSurfacesWithHydraParity;
+            return origCreateSurfaces.call(this);
+          };
+          wrapperState = {
+            origCreateSurfaces,
+            hadOwnProperty,
+            wrapper: createSurfacesWithHydraParity,
+            activeSpecs
+          };
+          CREATE_SURFACES_WRAPPERS.set(existingPipeline, wrapperState);
+          existingPipeline.createSurfaces = createSurfacesWithHydraParity;
+        }
+        wrapperState.activeSpecs.push(current);
+        let restored = false;
         restoreCreateSurfaces = () => {
-          if (existingPipeline.createSurfaces === createSurfacesWithHydraParity) {
-            if (hadOwnProperty) {
-              existingPipeline.createSurfaces = origCreateSurfaces;
-            } else {
-              delete existingPipeline.createSurfaces;
+          if (restored) return;
+          restored = true;
+          const idx = wrapperState.activeSpecs.lastIndexOf(current);
+          if (idx >= 0) wrapperState.activeSpecs.splice(idx, 1);
+          if (wrapperState.activeSpecs.length === 0) {
+            CREATE_SURFACES_WRAPPERS.delete(existingPipeline);
+            if (existingPipeline.createSurfaces === wrapperState.wrapper) {
+              if (wrapperState.hadOwnProperty) {
+                existingPipeline.createSurfaces = wrapperState.origCreateSurfaces;
+              } else {
+                delete existingPipeline.createSurfaces;
+              }
             }
           }
         };
