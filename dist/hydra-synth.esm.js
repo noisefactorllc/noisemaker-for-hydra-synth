@@ -2194,6 +2194,14 @@ function mergeShaderOverrides(generated, supplied = {}) {
   }
   return merged;
 }
+function destroyBackups(backend, backups) {
+  for (const backup of backups) {
+    try {
+      backend?.destroyTexture?.(backup.name);
+    } catch (_) {
+    }
+  }
+}
 function backupSurfaceRead(pipeline, surface) {
   const { backend } = pipeline;
   const state = pipeline.surfaces.get(surface);
@@ -2208,18 +2216,21 @@ function backupSurfaceRead(pipeline, surface) {
     format: texture.format,
     usage: ["render", "sample", "copySrc", "copyDst"]
   });
-  backend.copyTexture(state.read, name);
+  try {
+    backend.copyTexture(state.read, name);
+  } catch (error) {
+    try {
+      backend.destroyTexture?.(name);
+    } catch (_) {
+    }
+    throw error;
+  }
   return { name, surface };
 }
 function reconcileSurfaceFormats(renderer, outputSurfaces, preserveSurfaces = [], retainSurfaces = [], preBackups = []) {
   const pipeline = renderer.pipeline;
   if (!pipeline?.graph?.textures || !pipeline.backend?.textures || !pipeline.surfaces) {
-    for (const backup of preBackups) {
-      try {
-        pipeline?.backend?.destroyTexture?.(backup.name);
-      } catch (_) {
-      }
-    }
+    destroyBackups(pipeline?.backend, preBackups);
     return;
   }
   const promoted = new Set(outputSurfaces);
@@ -2251,25 +2262,34 @@ function reconcileSurfaceFormats(renderer, outputSurfaces, preserveSurfaces = []
       pipeline.graph.textures.delete(key);
     }
   }
-  let recreate = false;
   const backups = [...preBackups];
-  for (const surface of touched) {
-    const state = pipeline.surfaces.get(surface);
-    if (!state) continue;
-    const key = `global_${surface}`;
-    const desired = pipeline.graph.textures.get(key)?.format || "rgba16f";
-    const actual = pipeline.backend.textures.get(state.read)?.format;
-    if (actual === desired) continue;
-    if (preserve.has(surface) && pipeline.backend.getName?.() === "WebGPU") {
-      const base = current.get(surface) || HYDRA_SURFACE_SPEC;
-      const retained = { ...base, format: actual };
-      pipeline.graph.textures.set(key, retained);
-      current.set(surface, retained);
-      continue;
+  const surfacesToMigrate = [];
+  try {
+    for (const surface of touched) {
+      const state = pipeline.surfaces.get(surface);
+      if (!state) continue;
+      const key = `global_${surface}`;
+      const desired = pipeline.graph.textures.get(key)?.format || "rgba16f";
+      const actual = pipeline.backend.textures.get(state.read)?.format;
+      if (actual === desired) continue;
+      if (preserve.has(surface) && pipeline.backend.getName?.() === "WebGPU") {
+        const base = current.get(surface) || HYDRA_SURFACE_SPEC;
+        const retained = { ...base, format: actual };
+        pipeline.graph.textures.set(key, retained);
+        current.set(surface, retained);
+        continue;
+      }
+      if (preserve.has(surface) && !backups.some((b) => b.surface === surface)) {
+        backups.push(backupSurfaceRead(pipeline, surface));
+      }
+      surfacesToMigrate.push({ surface, state });
     }
-    if (preserve.has(surface) && !backups.some((b) => b.surface === surface)) {
-      backups.push(backupSurfaceRead(pipeline, surface));
-    }
+  } catch (error) {
+    destroyBackups(pipeline.backend, backups);
+    throw error;
+  }
+  let recreate = false;
+  for (const { surface, state } of surfacesToMigrate) {
     try {
       pipeline.backend.destroyTexture(state.read);
     } catch (_) {
@@ -2290,12 +2310,7 @@ function reconcileSurfaceFormats(renderer, outputSurfaces, preserveSurfaces = []
         pipeline.backend.copyTexture(backup.name, state.read);
       }
     } finally {
-      for (const backup of backups) {
-        try {
-          pipeline.backend.destroyTexture(backup.name);
-        } catch (_) {
-        }
-      }
+      destroyBackups(pipeline.backend, backups);
     }
   } else if (backups.length > 0) {
     try {
@@ -2306,12 +2321,7 @@ function reconcileSurfaceFormats(renderer, outputSurfaces, preserveSurfaces = []
         }
       }
     } finally {
-      for (const backup of backups) {
-        try {
-          pipeline.backend.destroyTexture(backup.name);
-        } catch (_) {
-        }
-      }
+      destroyBackups(pipeline.backend, backups);
     }
   }
   PROMOTED_SURFACES.set(renderer, current);
@@ -2376,14 +2386,19 @@ function installHydraCompiler(engine) {
     let restoreCreateSurfaces = null;
     if (existingPipeline) {
       if (existingPipeline.surfaces && existingPipeline.backend?.textures) {
-        for (const surface of existingPipeline.surfaces.keys()) {
-          const state = existingPipeline.surfaces.get(surface);
-          if (!state) continue;
-          const actual = existingPipeline.backend.textures.get(state.read)?.format;
-          const desired = current.get(surface)?.format || "rgba16f";
-          if (actual && actual !== desired && preserve.has(surface)) {
-            backups.push(backupSurfaceRead(existingPipeline, surface));
+        try {
+          for (const surface of existingPipeline.surfaces.keys()) {
+            const state = existingPipeline.surfaces.get(surface);
+            if (!state) continue;
+            const actual = existingPipeline.backend.textures.get(state.read)?.format;
+            const desired = current.get(surface)?.format || "rgba16f";
+            if (actual && actual !== desired && preserve.has(surface)) {
+              backups.push(backupSurfaceRead(existingPipeline, surface));
+            }
           }
+        } catch (error) {
+          destroyBackups(existingPipeline.backend, backups);
+          throw error;
         }
       }
       const origCreateSurfaces = existingPipeline.createSurfaces;
@@ -2423,21 +2438,15 @@ function installHydraCompiler(engine) {
     } finally {
       if (restoreCreateSurfaces) restoreCreateSurfaces();
       if (!succeeded) {
-        for (const backup of backups) {
-          existingPipeline?.backend?.destroyTexture?.(backup.name);
-        }
+        destroyBackups(existingPipeline?.backend, backups);
       }
     }
     if (!pipeline || this.pipeline !== pipeline) {
-      for (const backup of backups) {
-        existingPipeline?.backend?.destroyTexture?.(backup.name);
-      }
+      destroyBackups(existingPipeline?.backend, backups);
       return pipeline;
     }
     if (existingPipeline && existingPipeline !== pipeline) {
-      for (const backup of backups) {
-        existingPipeline?.backend?.destroyTexture?.(backup.name);
-      }
+      destroyBackups(existingPipeline?.backend, backups);
       backups.length = 0;
     }
     applyUniformBindings(pipeline, hydra.uniformBindings);
