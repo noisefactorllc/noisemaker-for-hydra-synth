@@ -14,6 +14,7 @@ export const EFFECTS = new Map(
 )
 const INSTALLED = Symbol('hydraCompilerInstalled')
 const PROMOTED_SURFACES = new WeakMap()
+const CREATE_SURFACES_WRAPPERS = new WeakMap()
 let surfaceBackupIndex = 0
 // Hydra output surfaces are 8-bit, like legacy Hydra's output framebuffers
 // (regl textures with the default uint8 type): every write rounds to 8 bits,
@@ -604,24 +605,45 @@ export function installHydraCompiler(engine) {
         }
       }
 
-      const origCreateSurfaces = existingPipeline.createSurfaces
-      if (typeof origCreateSurfaces === 'function') {
-        const hadOwnProperty = Object.prototype.hasOwnProperty.call(existingPipeline, 'createSurfaces')
-        const createSurfacesWithHydraParity = function() {
-          if (this.graph?.textures) {
-            for (const [surface, spec] of current) {
-              this.graph.textures.set(`global_${surface}`, spec)
+      if (typeof existingPipeline.createSurfaces === 'function') {
+        let wrapperState = CREATE_SURFACES_WRAPPERS.get(existingPipeline)
+        if (!wrapperState) {
+          const origCreateSurfaces = existingPipeline.createSurfaces
+          const hadOwnProperty = Object.prototype.hasOwnProperty.call(existingPipeline, 'createSurfaces')
+          const activeSpecs = []
+          const createSurfacesWithHydraParity = function() {
+            if (this.graph?.textures && activeSpecs.length > 0) {
+              const latest = activeSpecs[activeSpecs.length - 1]
+              for (const [surface, spec] of latest) {
+                this.graph.textures.set(`global_${surface}`, spec)
+              }
             }
+            return origCreateSurfaces.call(this)
           }
-          return origCreateSurfaces.call(this)
+          wrapperState = {
+            origCreateSurfaces,
+            hadOwnProperty,
+            wrapper: createSurfacesWithHydraParity,
+            activeSpecs
+          }
+          CREATE_SURFACES_WRAPPERS.set(existingPipeline, wrapperState)
+          existingPipeline.createSurfaces = createSurfacesWithHydraParity
         }
-        existingPipeline.createSurfaces = createSurfacesWithHydraParity
+        wrapperState.activeSpecs.push(current)
+        let restored = false
         restoreCreateSurfaces = () => {
-          if (existingPipeline.createSurfaces === createSurfacesWithHydraParity) {
-            if (hadOwnProperty) {
-              existingPipeline.createSurfaces = origCreateSurfaces
-            } else {
-              delete existingPipeline.createSurfaces
+          if (restored) return
+          restored = true
+          const idx = wrapperState.activeSpecs.lastIndexOf(current)
+          if (idx >= 0) wrapperState.activeSpecs.splice(idx, 1)
+          if (wrapperState.activeSpecs.length === 0) {
+            CREATE_SURFACES_WRAPPERS.delete(existingPipeline)
+            if (existingPipeline.createSurfaces === wrapperState.wrapper) {
+              if (wrapperState.hadOwnProperty) {
+                existingPipeline.createSurfaces = wrapperState.origCreateSurfaces
+              } else {
+                delete existingPipeline.createSurfaces
+              }
             }
           }
         }

@@ -2326,3 +2326,79 @@ test('compileWithHydraParity isolates per-texture destroyTexture throws when cle
   assert.equal(destroyed.filter(k => k.startsWith('_hydra_surface_backup_')).length, 1, 'second backup must still be destroyed when first destroyTexture throws')
 })
 
+test('overlapping compileWithHydraParity calls restore original createSurfaces in both settlement orders without leaking stale keys', async () => {
+  for (const settleOrder of ['first-then-second', 'second-then-first']) {
+    const planO0 = compiledPlan([{ op: 'hydra.gradient', args: {}, from: null, temp: 0 }], 'o0')
+    const planO1 = compiledPlan([{ op: 'hydra.gradient', args: {}, from: null, temp: 0 }], 'o1')
+
+    let nextPlan = planO0
+    const resolvers = []
+    let origCalls = 0
+
+    class ProtoPipeline {
+      constructor() {
+        this.graph = { textures: new Map(), passes: [] }
+        this.backend = { textures: new Map(), destroyTexture() {} }
+        this.surfaces = new Map()
+      }
+      createSurfaces() {
+        origCalls += 1
+      }
+    }
+
+    const originalCreateSurfaces = ProtoPipeline.prototype.createSurfaces
+
+    class CanvasRenderer {
+      constructor() {
+        this.pipeline = new ProtoPipeline()
+      }
+      async compile() {
+        await new Promise(resolve => resolvers.push(resolve))
+        return this.pipeline
+      }
+    }
+
+    const engine = { CanvasRenderer, compile: () => nextPlan }
+    installHydraCompiler(engine)
+    const renderer = new engine.CanvasRenderer()
+
+    nextPlan = planO0
+    const p1 = renderer.compile('compile 1')
+    nextPlan = planO1
+    const p2 = renderer.compile('compile 2')
+
+    assert.equal(resolvers.length, 2)
+    if (settleOrder === 'first-then-second') {
+      resolvers[0]()
+      await p1
+      resolvers[1]()
+      await p2
+    } else {
+      resolvers[1]()
+      await p2
+      resolvers[0]()
+      await p1
+    }
+
+    assert.equal(
+      renderer.pipeline.createSurfaces,
+      originalCreateSurfaces,
+      `${settleOrder}: createSurfaces must be restored to the original method`
+    )
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(renderer.pipeline, 'createSurfaces'),
+      false,
+      `${settleOrder}: prototype-inherited createSurfaces must not leave an own wrapper property`
+    )
+
+    renderer.pipeline.graph.textures.clear()
+    renderer.pipeline.createSurfaces()
+    assert.deepEqual(
+      [...renderer.pipeline.graph.textures.keys()],
+      [],
+      `${settleOrder}: subsequent createSurfaces() must not inject stale texture keys`
+    )
+    assert.equal(origCalls, 1)
+  }
+})
+
