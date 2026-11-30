@@ -2591,3 +2591,111 @@ test('compileWithHydraParity serializes overlapping compiles per renderer so que
   assert.equal(textures.get('global_o0_read').format, 'rgba8')
 })
 
+test('compileWithHydraParity serializes queued Hydra-then-Hydra compiles on the same renderer preserving read surface data and formats', async () => {
+  const textures = new Map([
+    ['global_o0_read', { format: 'rgba16f', width: 4, height: 4, value: 'initial-o0' }],
+    ['global_o0_write', { format: 'rgba16f', width: 4, height: 4, value: null }],
+    ['global_o1_read', { format: 'rgba16f', width: 4, height: 4, value: 'initial-o1' }],
+    ['global_o1_write', { format: 'rgba16f', width: 4, height: 4, value: null }]
+  ])
+  const observedCreateSurfaces = []
+  const pipeline = {
+    graph: { textures: new Map(), passes: [] },
+    surfaces: new Map([
+      ['o0', { read: 'global_o0_read', write: 'global_o0_write' }],
+      ['o1', { read: 'global_o1_read', write: 'global_o1_write' }]
+    ]),
+    backend: {
+      getName: () => 'WebGL2',
+      textures,
+      createTexture(name, spec) {
+        textures.set(name, { ...spec, value: null })
+      },
+      copyTexture(src, dst) {
+        const s = textures.get(src)
+        const d = textures.get(dst)
+        if (s && d) d.value = s.value
+      },
+      destroyTexture(name) {
+        textures.delete(name)
+      }
+    },
+    createSurfaces() {
+      const formats = {}
+      for (const s of ['o0', 'o1']) {
+        const fmt = this.graph.textures.get(`global_${s}`)?.format || 'rgba16f'
+        formats[s] = fmt
+        const existing = textures.get(`global_${s}_read`)
+        if (!existing || existing.format !== fmt) {
+          textures.set(`global_${s}_read`, { format: fmt, width: 4, height: 4, value: null })
+          textures.set(`global_${s}_write`, { format: fmt, width: 4, height: 4, value: null })
+          this.surfaces.set(s, { read: `global_${s}_read`, write: `global_${s}_write` })
+        }
+      }
+      observedCreateSurfaces.push(formats)
+    }
+  }
+
+  let releaseFirst
+  class CanvasRenderer {
+    constructor() {
+      this.pipeline = pipeline
+      this._queue = null
+    }
+    compile(source) {
+      const run = async () => {
+        if (source === 'HYDRA_FIRST') {
+          await new Promise(resolve => { releaseFirst = resolve })
+          this.pipeline.graph.textures = new Map()
+          this.pipeline.createSurfaces()
+          // Simulate frame rendered onto promoted o0 before queued second compile runs.
+          textures.get('global_o0_read').value = 'hydra-frame-1'
+          return this.pipeline
+        }
+        this.pipeline.graph.textures = new Map()
+        this.pipeline.createSurfaces()
+        return this.pipeline
+      }
+      const pending = this._queue ? this._queue.then(run, run) : run()
+      this._queue = pending
+      pending.then(
+        () => { if (this._queue === pending) this._queue = null },
+        () => { if (this._queue === pending) this._queue = null }
+      )
+      return pending
+    }
+  }
+
+  const engine = {
+    CanvasRenderer,
+    compile(source) {
+      if (source === 'HYDRA_FIRST') {
+        return compiledPlan([{ op: 'hydra.solid', args: {}, from: null, temp: 0 }], 'o0')
+      }
+      return compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0 }], 'o1')
+    }
+  }
+
+  installHydraCompiler(engine)
+  const renderer = new engine.CanvasRenderer()
+
+  const p1 = renderer.compile('HYDRA_FIRST')
+  const p2 = renderer.compile('HYDRA_SECOND')
+  assert.equal(typeof releaseFirst, 'function', 'first Hydra compile must start immediately')
+  releaseFirst()
+  await p1
+  await p2
+
+  assert.deepEqual(
+    observedCreateSurfaces,
+    [
+      { o0: 'rgba8', o1: 'rgba16f' },
+      { o0: 'rgba8', o1: 'rgba8' }
+    ],
+    'first Hydra compile must observe its own surface specs and queued second Hydra compile must retain o0 while promoting o1'
+  )
+  assert.equal(textures.get('global_o0_read').format, 'rgba8')
+  assert.equal(textures.get('global_o0_read').value, 'hydra-frame-1', 'queued second Hydra compile must preserve o0 read data')
+  assert.equal(textures.get('global_o1_read').format, 'rgba8')
+})
+
