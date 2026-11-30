@@ -15,6 +15,7 @@ export const EFFECTS = new Map(
 const INSTALLED = Symbol('hydraCompilerInstalled')
 const PROMOTED_SURFACES = new WeakMap()
 const CREATE_SURFACES_WRAPPERS = new WeakMap()
+const COMPILE_QUEUES = new WeakMap()
 let surfaceBackupIndex = 0
 // Hydra output surfaces are 8-bit, like legacy Hydra's output framebuffers
 // (regl textures with the default uint8 type): every write rounds to 8 bits,
@@ -557,7 +558,7 @@ export function installHydraCompiler(engine) {
 
   const compile = prototype.compile
   Object.defineProperty(prototype, INSTALLED, { value: true })
-  prototype.compile = async function compileWithHydraParity(source, options = {}) {
+  async function runCompileWithHydraParity(source, options = {}) {
     const compiled = engine.compile(source, options)
     const previous = PROMOTED_SURFACES.get(this) || new Map()
     const hydra = buildHydraShaderOverrides(compiled, previous)
@@ -697,6 +698,18 @@ export function installHydraCompiler(engine) {
       backups
     )
     return pipeline
+  }
+
+  prototype.compile = function compileWithHydraParity(source, options = {}) {
+    const run = () => runCompileWithHydraParity.call(this, source, options)
+    const previousQueue = COMPILE_QUEUES.get(this)
+    const pending = previousQueue ? previousQueue.then(run, run) : run()
+    const tail = pending.then(() => {}, () => {})
+    COMPILE_QUEUES.set(this, tail)
+    tail.then(() => {
+      if (COMPILE_QUEUES.get(this) === tail) COMPILE_QUEUES.delete(this)
+    })
+    return pending
   }
 
   return engine

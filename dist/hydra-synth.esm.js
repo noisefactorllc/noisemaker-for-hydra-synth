@@ -1921,6 +1921,7 @@ var EFFECTS = new Map(
 var INSTALLED = Symbol("hydraCompilerInstalled");
 var PROMOTED_SURFACES = /* @__PURE__ */ new WeakMap();
 var CREATE_SURFACES_WRAPPERS = /* @__PURE__ */ new WeakMap();
+var COMPILE_QUEUES = /* @__PURE__ */ new WeakMap();
 var surfaceBackupIndex = 0;
 var HYDRA_SURFACE_SPEC = Object.freeze({
   width: "screen",
@@ -2369,7 +2370,7 @@ function installHydraCompiler(engine) {
   if (prototype[INSTALLED]) return engine;
   const compile = prototype.compile;
   Object.defineProperty(prototype, INSTALLED, { value: true });
-  prototype.compile = async function compileWithHydraParity(source, options = {}) {
+  async function runCompileWithHydraParity(source, options = {}) {
     const compiled = engine.compile(source, options);
     const previous = PROMOTED_SURFACES.get(this) || /* @__PURE__ */ new Map();
     const hydra = buildHydraShaderOverrides(compiled, previous);
@@ -2498,6 +2499,19 @@ function installHydraCompiler(engine) {
       backups
     );
     return pipeline;
+  }
+  prototype.compile = function compileWithHydraParity(source, options = {}) {
+    const run = () => runCompileWithHydraParity.call(this, source, options);
+    const previousQueue = COMPILE_QUEUES.get(this);
+    const pending = previousQueue ? previousQueue.then(run, run) : run();
+    const tail = pending.then(() => {
+    }, () => {
+    });
+    COMPILE_QUEUES.set(this, tail);
+    tail.then(() => {
+      if (COMPILE_QUEUES.get(this) === tail) COMPILE_QUEUES.delete(this);
+    });
+    return pending;
   };
   return engine;
 }
