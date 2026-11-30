@@ -2453,5 +2453,19 @@ test('buildHydraShaderOverrides promotes downstream native targets in the same c
   const demoted = buildHydraShaderOverrides(demotedMulti, previousPromoted)
   assert.deepEqual(demoted.outputSurfaces, [], 'demoted native source o0 must not promote o1')
   assert.equal(demoted.preserveSurfaces, undefined, 'demoted native source o0 must not preserve o1')
+
+  // 3. Same-compile overwrite demotion: Hydra writes o0, then native synth.solid overwrites o0
+  // without reading a promoted surface, then native synth.perlin reads o0 -> writes o1.
+  // o1 must not inherit Hydra promotion once o0's last writer is native.
+  const sameCompileOverwrite = {
+    plans: [
+      ...compiledPlan([{ op: 'hydra.gradient', args: {}, from: null, temp: 0 }], 'o0').plans,
+      ...compiledPlan([{ op: 'synth.solid', args: {}, from: null, temp: 1 }], 'o0').plans,
+      ...compiledPlan([{ op: 'synth.perlin', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 2 }], 'o1').plans
+    ]
+  }
+  const overwritten = buildHydraShaderOverrides(sameCompileOverwrite, null)
+  assert.deepEqual(overwritten.outputSurfaces, ['o0'], 'native overwrite of o0 must stop downstream o1 promotion')
+  assert.equal(overwritten.preserveSurfaces, undefined, 'native overwrite of o0 must not preserve o1')
 })
 

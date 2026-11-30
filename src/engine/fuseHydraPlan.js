@@ -309,7 +309,7 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
           }
         }
       }
-    } else if (output && !outputSurfaces.includes(output)) {
+    } else if (output) {
       // Downstream-format parity: a plan whose final node is native (engine
       // or builtin) but whose inputs read a Hydra-promoted surface must not
       // have its write target fall back to the engine-default rgba16f — the
@@ -322,8 +322,10 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
         Object.values(step.args || {}).some(value =>
           value?.kind === 'output' && effectivePromoted.has(value.name)))
       if (readsPromotedSurface) {
-        outputSurfaces.push(output)
-        preserveSurfaces.push(output)
+        if (!outputSurfaces.includes(output)) {
+          outputSurfaces.push(output)
+          preserveSurfaces.push(output)
+        }
         effectivePromoted.add(output)
       } else {
         effectivePromoted.delete(output)
