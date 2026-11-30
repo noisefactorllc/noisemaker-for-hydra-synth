@@ -2161,3 +2161,168 @@ test('formats scalar and boolean literals into vector constructors in fused shad
   }
 })
 
+test('compileWithHydraParity cleans up all created backup textures if copyTexture throws on a second preserved surface', async () => {
+  const textures = new Map()
+  const destroyed = []
+  let copyCount = 0
+
+  const hydraMultiPreserve = {
+    plans: [
+      ...compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0 }], 'o0').plans,
+      ...compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o1' } }, from: null, temp: 1 }], 'o1').plans
+    ]
+  }
+
+  class CanvasRenderer {
+    constructor() {
+      this.pipeline = {
+        graph: { textures: new Map() },
+        backend: {
+          textures,
+          createTexture(name, spec) {
+            textures.set(name, { ...spec })
+          },
+          copyTexture(_src, _dst) {
+            copyCount += 1
+            if (copyCount === 2) throw new Error('copyTexture failed on second surface')
+          },
+          destroyTexture(name) {
+            textures.delete(name)
+            destroyed.push(name)
+          }
+        },
+        surfaces: new Map(),
+        createSurfaces() {
+          for (const s of ['o0', 'o1']) {
+            textures.set(`global_${s}_read`, { format: 'rgba16f', width: 4, height: 4 })
+            textures.set(`global_${s}_write`, { format: 'rgba16f', width: 4, height: 4 })
+            this.surfaces.set(s, { read: `global_${s}_read`, write: `global_${s}_write` })
+          }
+        }
+      }
+    }
+    async compile() { return this.pipeline }
+  }
+
+  const engine = { CanvasRenderer, compile: () => hydraMultiPreserve }
+  installHydraCompiler(engine)
+  const renderer = new engine.CanvasRenderer()
+  renderer.pipeline.createSurfaces()
+
+  await assert.rejects(() => renderer.compile('hydra two-surface'), /copyTexture failed on second surface/)
+  const remainingBackups = [...textures.keys()].filter(k => k.startsWith('_hydra_surface_backup_'))
+  assert.deepEqual(remainingBackups, [], `all backup textures must be destroyed on failure; leaked: ${JSON.stringify(remainingBackups)}`)
+  assert.equal(destroyed.filter(k => k.startsWith('_hydra_surface_backup_')).length, 2, 'both first and failed second backup textures must be destroyed')
+})
+
+test('reconcileSurfaceFormats creates all backups before destroying existing surfaces and cleans up on backup failure', async () => {
+  const textures = new Map()
+  const destroyed = []
+  let copyCount = 0
+
+  const hydraTwoSurfaces = {
+    plans: [
+      ...compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0 }], 'o0').plans,
+      ...compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o1' } }, from: null, temp: 1 }], 'o1').plans
+    ]
+  }
+
+  class CanvasRenderer {
+    constructor() {
+      this.pipeline = null
+    }
+    async compile() {
+      const pipeline = {
+        graph: { textures: new Map() },
+        backend: {
+          textures,
+          createTexture(name, spec) { textures.set(name, { ...spec }) },
+          copyTexture(_src, _dst) {
+            copyCount += 1
+            if (copyCount === 2) throw new Error('reconcile copyTexture failed')
+          },
+          destroyTexture(name) {
+            textures.delete(name)
+            destroyed.push(name)
+          }
+        },
+        surfaces: new Map(),
+        createSurfaces() {
+          for (const s of ['o0', 'o1']) {
+            textures.set(`global_${s}_read`, { format: 'rgba16f', width: 4, height: 4 })
+            textures.set(`global_${s}_write`, { format: 'rgba16f', width: 4, height: 4 })
+            this.surfaces.set(s, { read: `global_${s}_read`, write: `global_${s}_write` })
+          }
+        }
+      }
+      pipeline.createSurfaces()
+      this.pipeline = pipeline
+      return pipeline
+    }
+  }
+
+  const engine = { CanvasRenderer, compile: () => hydraTwoSurfaces }
+  installHydraCompiler(engine)
+  const renderer = new engine.CanvasRenderer()
+
+  await assert.rejects(() => renderer.compile('fresh pipeline'), /reconcile copyTexture failed/)
+  const remainingBackups = [...textures.keys()].filter(k => k.startsWith('_hydra_surface_backup_'))
+  assert.deepEqual(remainingBackups, [], 'all backups must be destroyed when reconcileSurfaceFormats backup fails')
+  assert.equal(renderer.pipeline.surfaces.has('o0'), true, 'existing surface o0 must not be destroyed before all backups succeed')
+  assert.equal(renderer.pipeline.surfaces.has('o1'), true, 'existing surface o1 must remain intact')
+  assert.equal(destroyed.includes('global_o0_read'), false, 'global_o0_read must not be destroyed before all backups succeed')
+})
+
+test('compileWithHydraParity isolates per-texture destroyTexture throws when cleaning up multiple backups', async () => {
+  const textures = new Map()
+  const destroyed = []
+  let firstDestroyFailed = false
+
+  const hydraTwoSurfaces = {
+    plans: [
+      ...compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0 }], 'o0').plans,
+      ...compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o1' } }, from: null, temp: 1 }], 'o1').plans
+    ]
+  }
+
+  class CanvasRenderer {
+    constructor() {
+      this.pipeline = {
+        graph: { textures: new Map() },
+        backend: {
+          textures,
+          createTexture(name, spec) { textures.set(name, { ...spec }) },
+          copyTexture() {},
+          destroyTexture(name) {
+            if (!firstDestroyFailed && name.startsWith('_hydra_surface_backup_')) {
+              firstDestroyFailed = true
+              throw new Error(`destroyTexture failed for ${name}`)
+            }
+            textures.delete(name)
+            destroyed.push(name)
+          }
+        },
+        surfaces: new Map(),
+        createSurfaces() {
+          for (const s of ['o0', 'o1']) {
+            textures.set(`global_${s}_read`, { format: 'rgba16f', width: 4, height: 4 })
+            textures.set(`global_${s}_write`, { format: 'rgba16f', width: 4, height: 4 })
+            this.surfaces.set(s, { read: `global_${s}_read`, write: `global_${s}_write` })
+          }
+        }
+      }
+    }
+    async compile() {
+      throw new Error('compile failed after backups')
+    }
+  }
+
+  const engine = { CanvasRenderer, compile: () => hydraTwoSurfaces }
+  installHydraCompiler(engine)
+  const renderer = new engine.CanvasRenderer()
+  renderer.pipeline.createSurfaces()
+
+  await assert.rejects(() => renderer.compile('fail compile'), /compile failed after backups/)
+  assert.equal(destroyed.filter(k => k.startsWith('_hydra_surface_backup_')).length, 1, 'second backup must still be destroyed when first destroyTexture throws')
+})
+
