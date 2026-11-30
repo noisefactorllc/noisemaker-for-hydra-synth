@@ -2429,3 +2429,29 @@ test('fused vec4 dynamic inputs create unique component uniform names and vec4f 
   assert.match(vecOut.shaderOverrides[1].sum.wgsl, /hydra_1_scale:\s*vec4f,/)
 })
 
+test('buildHydraShaderOverrides promotes downstream native targets in the same compile and skips demoted sources', () => {
+  // 1. Fresh multi-plan compile: Hydra writes o0, native plan reads o0 -> writes o1.
+  const freshMulti = {
+    plans: [
+      ...compiledPlan([{ op: 'hydra.gradient', args: {}, from: null, temp: 0 }], 'o0').plans,
+      ...compiledPlan([{ op: 'synth.perlin', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 1 }], 'o1').plans
+    ]
+  }
+  const fresh = buildHydraShaderOverrides(freshMulti, null)
+  assert.deepEqual(fresh.outputSurfaces, ['o0', 'o1'], 'same-compile native consumer of Hydra o0 must promote o1')
+  assert.deepEqual(fresh.preserveSurfaces, ['o1'], 'promoted downstream native target o1 must be preserved')
+
+  // 2. Demoted-source recompile: o0 was previously Hydra-promoted, now overwritten by native synth.solid,
+  // and plan 2 reads o0 natively into o1. Neither o0 nor o1 should be promoted.
+  const demotedMulti = {
+    plans: [
+      ...compiledPlan([{ op: 'synth.solid', args: {}, from: null, temp: 0 }], 'o0').plans,
+      ...compiledPlan([{ op: 'synth.perlin', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 1 }], 'o1').plans
+    ]
+  }
+  const previousPromoted = new Map([['o0', { format: 'rgba8' }]])
+  const demoted = buildHydraShaderOverrides(demotedMulti, previousPromoted)
+  assert.deepEqual(demoted.outputSurfaces, [], 'demoted native source o0 must not promote o1')
+  assert.equal(demoted.preserveSurfaces, undefined, 'demoted native source o0 must not preserve o1')
+})
+

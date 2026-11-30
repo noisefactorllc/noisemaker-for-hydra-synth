@@ -268,6 +268,9 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
   const preserveSurfaces = []
   const retainSurfaces = []
   const uniformBindings = {}
+  const effectivePromoted = new Set(
+    promotedSurfaces instanceof Map ? promotedSurfaces.keys() : (promotedSurfaces || [])
+  )
 
   for (const plan of compiled?.plans || []) {
     const chain = plan.chain || []
@@ -296,6 +299,7 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
     const finalStep = steps.get(finalTemp)
     if (finalStep && effectName(finalStep)) {
       outputSurfaces.push(output)
+      effectivePromoted.add(output)
       for (const step of steps.values()) {
         const name = effectName(step)
         if (!name) continue
@@ -305,7 +309,7 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
           }
         }
       }
-    } else if (promotedSurfaces && output && !outputSurfaces.includes(output)) {
+    } else if (output && !outputSurfaces.includes(output)) {
       // Downstream-format parity: a plan whose final node is native (engine
       // or builtin) but whose inputs read a Hydra-promoted surface must not
       // have its write target fall back to the engine-default rgba16f — the
@@ -316,10 +320,13 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
       const readsPromotedSurface = (plan.chain || []).some(step =>
         step.op !== '_write' &&
         Object.values(step.args || {}).some(value =>
-          value?.kind === 'output' && promotedSurfaces.has(value.name)))
+          value?.kind === 'output' && effectivePromoted.has(value.name)))
       if (readsPromotedSurface) {
         outputSurfaces.push(output)
         preserveSurfaces.push(output)
+        effectivePromoted.add(output)
+      } else {
+        effectivePromoted.delete(output)
       }
     }
 
