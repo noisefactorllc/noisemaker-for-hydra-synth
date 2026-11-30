@@ -2121,6 +2121,9 @@ function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
   const preserveSurfaces = [];
   const retainSurfaces = [];
   const uniformBindings = {};
+  const effectivePromoted = new Set(
+    promotedSurfaces instanceof Map ? promotedSurfaces.keys() : promotedSurfaces || []
+  );
   for (const plan of compiled?.plans || []) {
     const chain = plan.chain || [];
     const writeStep = [...chain].reverse().find((step) => step.op === "_write");
@@ -2143,6 +2146,7 @@ function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
     const finalStep = steps.get(finalTemp);
     if (finalStep && effectName(finalStep)) {
       outputSurfaces.push(output);
+      effectivePromoted.add(output);
       for (const step of steps.values()) {
         const name = effectName(step);
         if (!name) continue;
@@ -2152,11 +2156,16 @@ function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
           }
         }
       }
-    } else if (promotedSurfaces && output && !outputSurfaces.includes(output)) {
-      const readsPromotedSurface = (plan.chain || []).some((step) => step.op !== "_write" && Object.values(step.args || {}).some((value) => value?.kind === "output" && promotedSurfaces.has(value.name)));
+    } else if (output) {
+      const readsPromotedSurface = (plan.chain || []).some((step) => step.op !== "_write" && Object.values(step.args || {}).some((value) => value?.kind === "output" && effectivePromoted.has(value.name)));
       if (readsPromotedSurface) {
-        outputSurfaces.push(output);
-        preserveSurfaces.push(output);
+        if (!outputSurfaces.includes(output)) {
+          outputSurfaces.push(output);
+          preserveSurfaces.push(output);
+        }
+        effectivePromoted.add(output);
+      } else {
+        effectivePromoted.delete(output);
       }
     }
     try {
