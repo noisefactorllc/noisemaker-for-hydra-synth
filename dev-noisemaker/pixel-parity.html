@@ -27,9 +27,9 @@
     import { isExecutableHydraEffect } from '../src/engine/hydraGlsl.js'
 
     installBrowserDiagnostics()
-    const ENGINE_CDN = 'https://shaders.noisedeck.app/1.5.33'
-    const ENGINE_SOURCE = '015fd5e2e1c1d19de8a531f073ef4d8483929848'
-    const ENGINE_SHA256 = 'c8d2710d24d4a4e2d08f30fd2fc0882150968c22b73e5c9a332cdd6384cc3c11'
+    const ENGINE_CDN = 'https://shaders.noisedeck.app/1.5.35'
+    const ENGINE_SOURCE = 'fbfd91bafd522b2c0abd9de4baff8b091a97afd7'
+    const ENGINE_SHA256 = '7926235c308d07b18850015a80ac8d10d59f82499cbb156a069b4dde5371f756'
     const log = document.getElementById('log')
     // Sweep canvas size is overridable for size-coverage sweeps: the runner
     // executes this page at the default 64x64 and at 96x48 (?w=96&h=48).
@@ -47,7 +47,7 @@
       const metadataResponse = await fetch(`${ENGINE_CDN}/deployment-meta.json`)
       if (!metadataResponse.ok) throw new Error('Engine deployment identity unavailable')
       const metadata = await metadataResponse.json()
-      if (metadata.git_hash !== ENGINE_SOURCE || metadata.version !== '1.5.33') {
+      if (metadata.git_hash !== ENGINE_SOURCE || metadata.version !== '1.5.35') {
         throw new Error('Engine deployment identity does not match the parity pin')
       }
       const response = await fetch(`${ENGINE_CDN}/noisemaker-shaders-core.esm.min.js`)
