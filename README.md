@@ -39,15 +39,15 @@ renderer.start()
 
 Supported hosts are browsers with a WebGL2 implementation and network access to the engine CDN (`https://shaders.noisedeck.app/1`); the engine loads at runtime, so offline use is not supported. WebGPU is not supported; do not set `preferWebGPU: true`.
 
-Measured hosts, all at source 2569050 in [run 37728117034](https://github.com/noisefactorllc/noisemaker-for-hydra-synth/actions/runs/37728117034) on GitHub-hosted runners:
+The scheduled run of `.github/workflows/rendered-parity.yml` measures these hosts on GitHub-hosted runners. Each rendered-parity sweep covers every case that `TOTAL_CASES` in `scripts/ci-gate.mjs` declares, and a failed case fails the run.
 
-- Linux: Google Chrome 154.0.8037.57 headless on Ubuntu 24.04, without a GPU. The rendered-parity sweep is 108/108 byte-exact at 64×64 and at 96×48.
-- macOS: Chromium 141.0.7390.37 headless shell on macOS 15. The rendered-parity sweep is 108/108 byte-exact at both sizes.
-- Safari on macOS 15 through `safaridriver`, WebGL renderer `Apple GPU`. The rendered-parity sweep is 108/108 at 64×64, and the installed-package workflow passes (workflow page 13/13, bundle page 1/1, reinstall, removal).
-- Windows: Google Chrome on Windows Server 2025. The installed-package workflow test passes (1/1: pack, install, render, reinstall, remove). The rendered-parity sweep does not run on Windows.
-- Minimum version: Chromium 129.0.6668.29 on Ubuntu 24.04. The installed-package workflow test passes (1/1).
+- Linux: the runner's Google Chrome, headless, on Ubuntu 24.04 without a GPU. The sweep runs at 64×64 and at 96×48.
+- macOS: Chromium headless shell 141.0.7390.37 from Playwright 1.56.1 on macOS 15. The sweep runs at both sizes.
+- Safari on macOS 15 through `safaridriver`, WebGL renderer `Apple GPU`. The sweep runs at 64×64, and the installed-package workflow runs its workflow page, bundle page, reinstall and removal.
+- Windows: the runner's Google Chrome on Windows Server 2025. The sweep runs at both sizes, and the installed-package workflow test packs, installs, renders, reinstalls and removes the package.
+- Minimum version: Chromium 129.0.6668.29 from Playwright 1.47.2 on Ubuntu 24.04. The installed-package workflow test runs.
 
-Not measured: Linux with a hardware GPU, the rendered-parity sweep on Windows, and Firefox at the current source (its last measurement, Firefox 155.0 on Mesa llvmpipe, was at an earlier source).
+The hosted run does not measure Linux with a hardware GPU or Firefox. The compatibility report records the source, run, browser versions and result of the latest measurement of each host, these two included.
 
 The current record is the [compatibility report](https://github.com/noisefactorllc/noisemaker-for-hydra-synth/issues/4). Known qualification limits are the [issues labelled `gap`](https://github.com/noisefactorllc/noisemaker-for-hydra-synth/issues?q=is%3Aissue+label%3Agap).
 
