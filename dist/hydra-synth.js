@@ -2155,6 +2155,7 @@ void main() {
     const effectivePromoted = new Set(
       promotedSurfaces instanceof Map ? promotedSurfaces.keys() : promotedSurfaces || []
     );
+    const demotedSurfaces = /* @__PURE__ */ new Set();
     for (const plan of compiled?.plans || []) {
       const chain = plan.chain || [];
       const writeStep = [...chain].reverse().find((step) => step.op === "_write");
@@ -2163,11 +2164,13 @@ void main() {
       for (const step of chain) {
         if (step.op === "_write") continue;
         for (const value of Object.values(step.args || {})) {
-          if (value?.kind === "output") retainSurfaces.push(value.name);
+          if (value?.kind === "output" && !demotedSurfaces.has(value.name)) {
+            retainSurfaces.push(value.name);
+          }
         }
         if (output && effectName(step) === "prev") {
           preserveSurfaces.push(output);
-          retainSurfaces.push(output);
+          if (!demotedSurfaces.has(output)) retainSurfaces.push(output);
         }
       }
       if (finalTemp == null || !output) continue;
@@ -2178,6 +2181,7 @@ void main() {
       if (finalStep && effectName(finalStep)) {
         outputSurfaces.push(output);
         effectivePromoted.add(output);
+        demotedSurfaces.delete(output);
         for (const step of steps.values()) {
           const name = effectName(step);
           if (!name) continue;
@@ -2195,8 +2199,10 @@ void main() {
             preserveSurfaces.push(output);
           }
           effectivePromoted.add(output);
+          demotedSurfaces.delete(output);
         } else {
           effectivePromoted.delete(output);
+          demotedSurfaces.add(output);
         }
       }
       try {

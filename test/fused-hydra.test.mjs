@@ -2699,3 +2699,103 @@ test('compileWithHydraParity serializes queued Hydra-then-Hydra compiles on the 
   assert.equal(textures.get('global_o1_read').format, 'rgba8')
 })
 
+test('native overwrite followed by native read retires Hydra promotion across installHydraCompiler and later compiles', async () => {
+  function singlePlan(op, output, args = {}, temp = 0) {
+    return {
+      plans: [{
+        chain: [
+          { op, args, from: null, temp },
+          { op: '_write', args: { tex: { kind: 'output', name: output } }, from: temp, temp: temp + 1, builtin: true }
+        ],
+        write: { kind: 'output', name: output }
+      }]
+    }
+  }
+
+  const initialHydra = singlePlan('hydra.gradient', 'o0', { speed: 0 })
+  const overwriteThenRead = {
+    plans: [
+      ...singlePlan('synth.solid', 'o0').plans,
+      ...singlePlan('synth.perlin', 'o1', { tex: { kind: 'output', name: 'o0' } }, 2).plans
+    ]
+  }
+  const laterRead = singlePlan('synth.perlin', 'o2', { tex: { kind: 'output', name: 'o0' } })
+  const readBeforeOverwrite = {
+    plans: [
+      ...singlePlan('synth.perlin', 'o1', { tex: { kind: 'output', name: 'o0' } }, 0).plans,
+      ...singlePlan('synth.solid', 'o0', {}, 2).plans
+    ]
+  }
+  const implicitFeedback = singlePlan('hydra.prev', 'o0')
+
+  function createHarness() {
+    const pipeline = {
+      graph: { textures: new Map(), passes: [] },
+      surfaces: new Map(),
+      backend: {
+        textures: new Map(),
+        getName() { return 'WebGL2' },
+        createTexture(name, spec) { this.textures.set(name, { ...spec }) },
+        destroyTexture(name) { this.textures.delete(name) },
+        copyTexture() {}
+      },
+      createSurfaces() {
+        for (const surface of ['o0', 'o1', 'o2']) {
+          const format = this.graph.textures.get(`global_${surface}`)?.format || 'rgba16f'
+          const read = `global_${surface}_read`
+          const write = `global_${surface}_write`
+          this.backend.textures.set(read, { format, width: 1, height: 1 })
+          this.backend.textures.set(write, { format, width: 1, height: 1 })
+          this.surfaces.set(surface, { read, write })
+        }
+      }
+    }
+    class CanvasRenderer {
+      constructor() { this.pipeline = pipeline }
+      async compile() {
+        this.pipeline.graph.textures = new Map()
+        this.pipeline.createSurfaces()
+        return this.pipeline
+      }
+    }
+    const engine = { CanvasRenderer, compile(source) { return source } }
+    installHydraCompiler(engine)
+    const renderer = new engine.CanvasRenderer()
+    const formats = () => Object.fromEntries(
+      [...pipeline.surfaces].map(([name, state]) => [name, pipeline.backend.textures.get(state.read).format])
+    )
+    return { renderer, formats }
+  }
+
+  // Case 1: Native overwrite followed by native read retires promotion completely.
+  const plannerDemoted = buildHydraShaderOverrides(overwriteThenRead, new Map([['o0', { format: 'rgba8' }]]))
+  assert.deepEqual(plannerDemoted.outputSurfaces, [])
+  assert.equal(plannerDemoted.retainSurfaces, undefined)
+
+  const h1 = createHarness()
+  await h1.renderer.compile(initialHydra)
+  assert.equal(h1.formats().o0, 'rgba8')
+
+  await h1.renderer.compile(overwriteThenRead)
+  assert.equal(h1.formats().o0, 'rgba16f', 'native overwrite must retire previous Hydra promotion')
+  assert.equal(h1.formats().o1, 'rgba16f', 'native consumer after native overwrite must stay rgba16f')
+
+  await h1.renderer.compile(laterRead)
+  assert.equal(h1.formats().o0, 'rgba16f')
+  assert.equal(h1.formats().o2, 'rgba16f', 'later native read must not revive retired Hydra promotion')
+
+  // Case 2: Legitimate read-before-write retains previous Hydra contents and promotes consumer.
+  const h2 = createHarness()
+  await h2.renderer.compile(initialHydra)
+  assert.equal(h2.formats().o0, 'rgba8')
+  await h2.renderer.compile(readBeforeOverwrite)
+  assert.equal(h2.formats().o0, 'rgba8', 'read-before-write must retain previous Hydra surface for the reader')
+  assert.equal(h2.formats().o1, 'rgba8', 'consumer reading before overwrite must inherit Hydra promotion')
+
+  // Case 3: Implicit prev feedback preserves Hydra promotion.
+  const h3 = createHarness()
+  await h3.renderer.compile(initialHydra)
+  await h3.renderer.compile(implicitFeedback)
+  assert.equal(h3.formats().o0, 'rgba8', 'prev feedback must preserve Hydra promotion')
+})
+
