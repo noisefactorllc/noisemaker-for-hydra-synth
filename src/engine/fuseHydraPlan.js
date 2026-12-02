@@ -14,6 +14,8 @@ export const EFFECTS = new Map(
 )
 const INSTALLED = Symbol('hydraCompilerInstalled')
 const PROMOTED_SURFACES = new WeakMap()
+const CREATE_SURFACES_WRAPPERS = new WeakMap()
+const COMPILE_QUEUES = new WeakMap()
 let surfaceBackupIndex = 0
 // Hydra output surfaces are 8-bit, like legacy Hydra's output framebuffers
 // (regl textures with the default uint8 type): every write rounds to 8 bits,
@@ -108,9 +110,9 @@ function valueLiteral(value, input, temp, bindings, bindingTypes) {
   }
   if (Array.isArray(resolved)) {
     if (!/^vec[234]$/.test(type)) throw new Error(`Unsupported Hydra input type '${type}'`)
-    return `${type}(${resolved.map(item => valueLiteral(
+    return `${type}(${resolved.map((item, index) => valueLiteral(
       item,
-      { type: 'float', name: input.name },
+      { type: 'float', name: `${input.name}_${index}`, min: input.min, max: input.max },
       temp,
       bindings,
       bindingTypes
@@ -258,7 +260,7 @@ void main() {
   fragColor = _hydra_node_${finalTemp}(_st);
 }
 `
-  return { glsl, uniformBindings }
+  return { glsl, uniformBindings, bindingTypes }
 }
 
 export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
@@ -267,6 +269,9 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
   const preserveSurfaces = []
   const retainSurfaces = []
   const uniformBindings = {}
+  const effectivePromoted = new Set(
+    promotedSurfaces instanceof Map ? promotedSurfaces.keys() : (promotedSurfaces || [])
+  )
 
   for (const plan of compiled?.plans || []) {
     const chain = plan.chain || []
@@ -295,6 +300,7 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
     const finalStep = steps.get(finalTemp)
     if (finalStep && effectName(finalStep)) {
       outputSurfaces.push(output)
+      effectivePromoted.add(output)
       for (const step of steps.values()) {
         const name = effectName(step)
         if (!name) continue
@@ -304,7 +310,7 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
           }
         }
       }
-    } else if (promotedSurfaces && output && !outputSurfaces.includes(output)) {
+    } else if (output) {
       // Downstream-format parity: a plan whose final node is native (engine
       // or builtin) but whose inputs read a Hydra-promoted surface must not
       // have its write target fall back to the engine-default rgba16f — the
@@ -315,10 +321,15 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
       const readsPromotedSurface = (plan.chain || []).some(step =>
         step.op !== '_write' &&
         Object.values(step.args || {}).some(value =>
-          value?.kind === 'output' && promotedSurfaces.has(value.name)))
+          value?.kind === 'output' && effectivePromoted.has(value.name)))
       if (readsPromotedSurface) {
-        outputSurfaces.push(output)
-        preserveSurfaces.push(output)
+        if (!outputSurfaces.includes(output)) {
+          outputSurfaces.push(output)
+          preserveSurfaces.push(output)
+        }
+        effectivePromoted.add(output)
+      } else {
+        effectivePromoted.delete(output)
       }
     }
 
@@ -337,7 +348,8 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
         // engine's bind group declares every pass-input pair.
         override.wgsl = translateFusedProgram(fused.glsl, {
           textureInputs: hydraPassTextureInputs(final.effect),
-          uniformNames: Object.keys(fused.uniformBindings)
+          uniformNames: Object.keys(fused.uniformBindings),
+          uniformTypes: fused.bindingTypes
         })
       } catch (_) {
         // A translation failure leaves the GLSL override untouched; the
@@ -378,6 +390,14 @@ function mergeShaderOverrides(generated, supplied = {}) {
   return merged
 }
 
+function destroyBackups(backend, backups) {
+  for (const backup of backups) {
+    try {
+      backend?.destroyTexture?.(backup.name)
+    } catch (_) {}
+  }
+}
+
 function backupSurfaceRead(pipeline, surface) {
   const { backend } = pipeline
   const state = pipeline.surfaces.get(surface)
@@ -394,7 +414,14 @@ function backupSurfaceRead(pipeline, surface) {
     format: texture.format,
     usage: ['render', 'sample', 'copySrc', 'copyDst']
   })
-  backend.copyTexture(state.read, name)
+  try {
+    backend.copyTexture(state.read, name)
+  } catch (error) {
+    try {
+      backend.destroyTexture?.(name)
+    } catch (_) {}
+    throw error
+  }
   return { name, surface }
 }
 
@@ -407,11 +434,7 @@ function reconcileSurfaceFormats(
 ) {
   const pipeline = renderer.pipeline
   if (!pipeline?.graph?.textures || !pipeline.backend?.textures || !pipeline.surfaces) {
-    for (const backup of preBackups) {
-      try {
-        pipeline?.backend?.destroyTexture?.(backup.name)
-      } catch (_) {}
-    }
+    destroyBackups(pipeline?.backend, preBackups)
     return
   }
 
@@ -448,25 +471,35 @@ function reconcileSurfaceFormats(
     }
   }
 
-  let recreate = false
   const backups = [...preBackups]
-  for (const surface of touched) {
-    const state = pipeline.surfaces.get(surface)
-    if (!state) continue
-    const key = `global_${surface}`
-    const desired = pipeline.graph.textures.get(key)?.format || 'rgba16f'
-    const actual = pipeline.backend.textures.get(state.read)?.format
-    if (actual === desired) continue
-    if (preserve.has(surface) && pipeline.backend.getName?.() === 'WebGPU') {
-      const base = current.get(surface) || HYDRA_SURFACE_SPEC
-      const retained = { ...base, format: actual }
-      pipeline.graph.textures.set(key, retained)
-      current.set(surface, retained)
-      continue
+  const surfacesToMigrate = []
+  try {
+    for (const surface of touched) {
+      const state = pipeline.surfaces.get(surface)
+      if (!state) continue
+      const key = `global_${surface}`
+      const desired = pipeline.graph.textures.get(key)?.format || 'rgba16f'
+      const actual = pipeline.backend.textures.get(state.read)?.format
+      if (actual === desired) continue
+      if (preserve.has(surface) && pipeline.backend.getName?.() === 'WebGPU') {
+        const base = current.get(surface) || HYDRA_SURFACE_SPEC
+        const retained = { ...base, format: actual }
+        pipeline.graph.textures.set(key, retained)
+        current.set(surface, retained)
+        continue
+      }
+      if (preserve.has(surface) && !backups.some(b => b.surface === surface)) {
+        backups.push(backupSurfaceRead(pipeline, surface))
+      }
+      surfacesToMigrate.push({ surface, state })
     }
-    if (preserve.has(surface) && !backups.some(b => b.surface === surface)) {
-      backups.push(backupSurfaceRead(pipeline, surface))
-    }
+  } catch (error) {
+    destroyBackups(pipeline.backend, backups)
+    throw error
+  }
+
+  let recreate = false
+  for (const { surface, state } of surfacesToMigrate) {
     try { pipeline.backend.destroyTexture(state.read) } catch (_) {}
     try { pipeline.backend.destroyTexture(state.write) } catch (_) {}
     pipeline.surfaces.delete(surface)
@@ -481,9 +514,7 @@ function reconcileSurfaceFormats(
         pipeline.backend.copyTexture(backup.name, state.read)
       }
     } finally {
-      for (const backup of backups) {
-        try { pipeline.backend.destroyTexture(backup.name) } catch (_) {}
-      }
+      destroyBackups(pipeline.backend, backups)
     }
   } else if (backups.length > 0) {
     try {
@@ -494,9 +525,7 @@ function reconcileSurfaceFormats(
         }
       }
     } finally {
-      for (const backup of backups) {
-        try { pipeline.backend.destroyTexture(backup.name) } catch (_) {}
-      }
+      destroyBackups(pipeline.backend, backups)
     }
   }
   PROMOTED_SURFACES.set(renderer, current)
@@ -529,7 +558,7 @@ export function installHydraCompiler(engine) {
 
   const compile = prototype.compile
   Object.defineProperty(prototype, INSTALLED, { value: true })
-  prototype.compile = async function compileWithHydraParity(source, options = {}) {
+  async function runCompileWithHydraParity(source, options = {}) {
     const compiled = engine.compile(source, options)
     const previous = PROMOTED_SURFACES.get(this) || new Map()
     const hydra = buildHydraShaderOverrides(compiled, previous)
@@ -571,35 +600,61 @@ export function installHydraCompiler(engine) {
     let restoreCreateSurfaces = null
     if (existingPipeline) {
       if (existingPipeline.surfaces && existingPipeline.backend?.textures) {
-        for (const surface of existingPipeline.surfaces.keys()) {
-          const state = existingPipeline.surfaces.get(surface)
-          if (!state) continue
-          const actual = existingPipeline.backend.textures.get(state.read)?.format
-          const desired = current.get(surface)?.format || 'rgba16f'
-          if (actual && actual !== desired && preserve.has(surface)) {
-            backups.push(backupSurfaceRead(existingPipeline, surface))
+        try {
+          for (const surface of existingPipeline.surfaces.keys()) {
+            const state = existingPipeline.surfaces.get(surface)
+            if (!state) continue
+            const actual = existingPipeline.backend.textures.get(state.read)?.format
+            const desired = current.get(surface)?.format || 'rgba16f'
+            if (actual && actual !== desired && preserve.has(surface)) {
+              backups.push(backupSurfaceRead(existingPipeline, surface))
+            }
           }
+        } catch (error) {
+          destroyBackups(existingPipeline.backend, backups)
+          throw error
         }
       }
 
-      const origCreateSurfaces = existingPipeline.createSurfaces
-      if (typeof origCreateSurfaces === 'function') {
-        const hadOwnProperty = Object.prototype.hasOwnProperty.call(existingPipeline, 'createSurfaces')
-        const createSurfacesWithHydraParity = function() {
-          if (this.graph?.textures) {
-            for (const [surface, spec] of current) {
-              this.graph.textures.set(`global_${surface}`, spec)
+      if (typeof existingPipeline.createSurfaces === 'function') {
+        let wrapperState = CREATE_SURFACES_WRAPPERS.get(existingPipeline)
+        if (!wrapperState) {
+          const origCreateSurfaces = existingPipeline.createSurfaces
+          const hadOwnProperty = Object.prototype.hasOwnProperty.call(existingPipeline, 'createSurfaces')
+          const activeSpecs = []
+          const createSurfacesWithHydraParity = function() {
+            if (this.graph?.textures && activeSpecs.length > 0) {
+              const latest = activeSpecs[activeSpecs.length - 1]
+              for (const [surface, spec] of latest) {
+                this.graph.textures.set(`global_${surface}`, spec)
+              }
             }
+            return origCreateSurfaces.call(this)
           }
-          return origCreateSurfaces.call(this)
+          wrapperState = {
+            origCreateSurfaces,
+            hadOwnProperty,
+            wrapper: createSurfacesWithHydraParity,
+            activeSpecs
+          }
+          CREATE_SURFACES_WRAPPERS.set(existingPipeline, wrapperState)
+          existingPipeline.createSurfaces = createSurfacesWithHydraParity
         }
-        existingPipeline.createSurfaces = createSurfacesWithHydraParity
+        wrapperState.activeSpecs.push(current)
+        let restored = false
         restoreCreateSurfaces = () => {
-          if (existingPipeline.createSurfaces === createSurfacesWithHydraParity) {
-            if (hadOwnProperty) {
-              existingPipeline.createSurfaces = origCreateSurfaces
-            } else {
-              delete existingPipeline.createSurfaces
+          if (restored) return
+          restored = true
+          const idx = wrapperState.activeSpecs.lastIndexOf(current)
+          if (idx >= 0) wrapperState.activeSpecs.splice(idx, 1)
+          if (wrapperState.activeSpecs.length === 0) {
+            CREATE_SURFACES_WRAPPERS.delete(existingPipeline)
+            if (existingPipeline.createSurfaces === wrapperState.wrapper) {
+              if (wrapperState.hadOwnProperty) {
+                existingPipeline.createSurfaces = wrapperState.origCreateSurfaces
+              } else {
+                delete existingPipeline.createSurfaces
+              }
             }
           }
         }
@@ -620,23 +675,17 @@ export function installHydraCompiler(engine) {
     } finally {
       if (restoreCreateSurfaces) restoreCreateSurfaces()
       if (!succeeded) {
-        for (const backup of backups) {
-          existingPipeline?.backend?.destroyTexture?.(backup.name)
-        }
+        destroyBackups(existingPipeline?.backend, backups)
       }
     }
 
     if (!pipeline || this.pipeline !== pipeline) {
-      for (const backup of backups) {
-        existingPipeline?.backend?.destroyTexture?.(backup.name)
-      }
+      destroyBackups(existingPipeline?.backend, backups)
       return pipeline
     }
 
     if (existingPipeline && existingPipeline !== pipeline) {
-      for (const backup of backups) {
-        existingPipeline?.backend?.destroyTexture?.(backup.name)
-      }
+      destroyBackups(existingPipeline?.backend, backups)
       backups.length = 0
     }
 
@@ -649,6 +698,18 @@ export function installHydraCompiler(engine) {
       backups
     )
     return pipeline
+  }
+
+  prototype.compile = function compileWithHydraParity(source, options = {}) {
+    const run = () => runCompileWithHydraParity.call(this, source, options)
+    const previousQueue = COMPILE_QUEUES.get(this)
+    const pending = previousQueue ? previousQueue.then(run, run) : run()
+    const tail = pending.then(() => {}, () => {})
+    COMPILE_QUEUES.set(this, tail)
+    tail.then(() => {
+      if (COMPILE_QUEUES.get(this) === tail) COMPILE_QUEUES.delete(this)
+    })
+    return pending
   }
 
   return engine

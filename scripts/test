@@ -70,6 +70,7 @@ function moduleExercises(file, keys) {
 
 const allTests = readdirSync(join(process.cwd(), 'test'))
   .filter(f => f.endsWith('.test.mjs'))
+  .sort()
   .map(f => join('test', f))
 const changedPaths = parseChangedPaths(process.env.NM_CHANGED_FILES)
 let unitTests = allTests
@@ -83,7 +84,8 @@ if (changedPaths !== null) {
     allTests.forEach((file, i) => { if (moduleExercises(file, keys)) selected.add(i) })
     runSweep = sweepSelected(keys)
   }
-  if (selected.size === 0 && !runSweep) {
+  const selectedTests = allTests.filter((_, i) => selected.has(i))
+  if (selectedTests.length === 0 && !runSweep) {
     console.error('NM_CHANGED_FILES: no test exercises the changed paths; fix the paths or the selection rules in scripts/test')
     process.exit(1)
   }
@@ -94,9 +96,13 @@ if (changedPaths !== null) {
     ? { count, index }
     : null
   if (shard) {
-    unitTests = allTests.filter((_, i) => selected.has(i) && i % shard.count === shard.index)
+    unitTests = selectedTests.filter((_, idx) => idx % shard.count === shard.index)
+    if (selectedTests.length > 0 && unitTests.length === 0) {
+      console.error(`NM_CHANGED_FILES: shard ${shard.index} of ${shard.count} selects no unit module of ${selectedTests.length}`)
+      process.exit(1)
+    }
   } else {
-    unitTests = allTests.filter((_, i) => selected.has(i))
+    unitTests = selectedTests
   }
   console.log(`NM_CHANGED_FILES: ${unitTests.length} of ${allTests.length} unit modules, rendered sweep ${runSweep ? 'selected' : 'not selected'}`)
 }

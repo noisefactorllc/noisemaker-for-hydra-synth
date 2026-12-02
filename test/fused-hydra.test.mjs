@@ -2161,3 +2161,541 @@ test('formats scalar and boolean literals into vector constructors in fused shad
   }
 })
 
+test('compileWithHydraParity cleans up all created backup textures if copyTexture throws on a second preserved surface', async () => {
+  const textures = new Map()
+  const destroyed = []
+  let copyCount = 0
+
+  const hydraMultiPreserve = {
+    plans: [
+      ...compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0 }], 'o0').plans,
+      ...compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o1' } }, from: null, temp: 1 }], 'o1').plans
+    ]
+  }
+
+  class CanvasRenderer {
+    constructor() {
+      this.pipeline = {
+        graph: { textures: new Map() },
+        backend: {
+          textures,
+          createTexture(name, spec) {
+            textures.set(name, { ...spec })
+          },
+          copyTexture(_src, _dst) {
+            copyCount += 1
+            if (copyCount === 2) throw new Error('copyTexture failed on second surface')
+          },
+          destroyTexture(name) {
+            textures.delete(name)
+            destroyed.push(name)
+          }
+        },
+        surfaces: new Map(),
+        createSurfaces() {
+          for (const s of ['o0', 'o1']) {
+            textures.set(`global_${s}_read`, { format: 'rgba16f', width: 4, height: 4 })
+            textures.set(`global_${s}_write`, { format: 'rgba16f', width: 4, height: 4 })
+            this.surfaces.set(s, { read: `global_${s}_read`, write: `global_${s}_write` })
+          }
+        }
+      }
+    }
+    async compile() { return this.pipeline }
+  }
+
+  const engine = { CanvasRenderer, compile: () => hydraMultiPreserve }
+  installHydraCompiler(engine)
+  const renderer = new engine.CanvasRenderer()
+  renderer.pipeline.createSurfaces()
+
+  await assert.rejects(() => renderer.compile('hydra two-surface'), /copyTexture failed on second surface/)
+  const remainingBackups = [...textures.keys()].filter(k => k.startsWith('_hydra_surface_backup_'))
+  assert.deepEqual(remainingBackups, [], `all backup textures must be destroyed on failure; leaked: ${JSON.stringify(remainingBackups)}`)
+  assert.equal(destroyed.filter(k => k.startsWith('_hydra_surface_backup_')).length, 2, 'both first and failed second backup textures must be destroyed')
+})
+
+test('reconcileSurfaceFormats creates all backups before destroying existing surfaces and cleans up on backup failure', async () => {
+  const textures = new Map()
+  const destroyed = []
+  let copyCount = 0
+
+  const hydraTwoSurfaces = {
+    plans: [
+      ...compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0 }], 'o0').plans,
+      ...compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o1' } }, from: null, temp: 1 }], 'o1').plans
+    ]
+  }
+
+  class CanvasRenderer {
+    constructor() {
+      this.pipeline = null
+    }
+    async compile() {
+      const pipeline = {
+        graph: { textures: new Map() },
+        backend: {
+          textures,
+          createTexture(name, spec) { textures.set(name, { ...spec }) },
+          copyTexture(_src, _dst) {
+            copyCount += 1
+            if (copyCount === 2) throw new Error('reconcile copyTexture failed')
+          },
+          destroyTexture(name) {
+            textures.delete(name)
+            destroyed.push(name)
+          }
+        },
+        surfaces: new Map(),
+        createSurfaces() {
+          for (const s of ['o0', 'o1']) {
+            textures.set(`global_${s}_read`, { format: 'rgba16f', width: 4, height: 4 })
+            textures.set(`global_${s}_write`, { format: 'rgba16f', width: 4, height: 4 })
+            this.surfaces.set(s, { read: `global_${s}_read`, write: `global_${s}_write` })
+          }
+        }
+      }
+      pipeline.createSurfaces()
+      this.pipeline = pipeline
+      return pipeline
+    }
+  }
+
+  const engine = { CanvasRenderer, compile: () => hydraTwoSurfaces }
+  installHydraCompiler(engine)
+  const renderer = new engine.CanvasRenderer()
+
+  await assert.rejects(() => renderer.compile('fresh pipeline'), /reconcile copyTexture failed/)
+  const remainingBackups = [...textures.keys()].filter(k => k.startsWith('_hydra_surface_backup_'))
+  assert.deepEqual(remainingBackups, [], 'all backups must be destroyed when reconcileSurfaceFormats backup fails')
+  assert.equal(renderer.pipeline.surfaces.has('o0'), true, 'existing surface o0 must not be destroyed before all backups succeed')
+  assert.equal(renderer.pipeline.surfaces.has('o1'), true, 'existing surface o1 must remain intact')
+  assert.equal(destroyed.includes('global_o0_read'), false, 'global_o0_read must not be destroyed before all backups succeed')
+})
+
+test('compileWithHydraParity isolates per-texture destroyTexture throws when cleaning up multiple backups', async () => {
+  const textures = new Map()
+  const destroyed = []
+  let firstDestroyFailed = false
+
+  const hydraTwoSurfaces = {
+    plans: [
+      ...compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0 }], 'o0').plans,
+      ...compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o1' } }, from: null, temp: 1 }], 'o1').plans
+    ]
+  }
+
+  class CanvasRenderer {
+    constructor() {
+      this.pipeline = {
+        graph: { textures: new Map() },
+        backend: {
+          textures,
+          createTexture(name, spec) { textures.set(name, { ...spec }) },
+          copyTexture() {},
+          destroyTexture(name) {
+            if (!firstDestroyFailed && name.startsWith('_hydra_surface_backup_')) {
+              firstDestroyFailed = true
+              throw new Error(`destroyTexture failed for ${name}`)
+            }
+            textures.delete(name)
+            destroyed.push(name)
+          }
+        },
+        surfaces: new Map(),
+        createSurfaces() {
+          for (const s of ['o0', 'o1']) {
+            textures.set(`global_${s}_read`, { format: 'rgba16f', width: 4, height: 4 })
+            textures.set(`global_${s}_write`, { format: 'rgba16f', width: 4, height: 4 })
+            this.surfaces.set(s, { read: `global_${s}_read`, write: `global_${s}_write` })
+          }
+        }
+      }
+    }
+    async compile() {
+      throw new Error('compile failed after backups')
+    }
+  }
+
+  const engine = { CanvasRenderer, compile: () => hydraTwoSurfaces }
+  installHydraCompiler(engine)
+  const renderer = new engine.CanvasRenderer()
+  renderer.pipeline.createSurfaces()
+
+  await assert.rejects(() => renderer.compile('fail compile'), /compile failed after backups/)
+  assert.equal(destroyed.filter(k => k.startsWith('_hydra_surface_backup_')).length, 1, 'second backup must still be destroyed when first destroyTexture throws')
+})
+
+test('overlapping compileWithHydraParity calls restore original createSurfaces in both settlement orders without leaking stale keys', async () => {
+  for (const settleOrder of ['first-then-second', 'second-then-first']) {
+    const planO0 = compiledPlan([{ op: 'hydra.gradient', args: {}, from: null, temp: 0 }], 'o0')
+    const planO1 = compiledPlan([{ op: 'hydra.gradient', args: {}, from: null, temp: 0 }], 'o1')
+
+    let nextPlan = planO0
+    const resolvers = []
+    let origCalls = 0
+
+    class ProtoPipeline {
+      constructor() {
+        this.graph = { textures: new Map(), passes: [] }
+        this.backend = { textures: new Map(), destroyTexture() {} }
+        this.surfaces = new Map()
+      }
+      createSurfaces() {
+        origCalls += 1
+      }
+    }
+
+    const originalCreateSurfaces = ProtoPipeline.prototype.createSurfaces
+
+    class CanvasRenderer {
+      constructor(sharedPipeline) {
+        this.pipeline = sharedPipeline
+      }
+      async compile() {
+        await new Promise(resolve => resolvers.push(resolve))
+        return this.pipeline
+      }
+    }
+
+    const engine = { CanvasRenderer, compile: () => nextPlan }
+    installHydraCompiler(engine)
+    const sharedPipeline = new ProtoPipeline()
+    const renderer1 = new engine.CanvasRenderer(sharedPipeline)
+    const renderer2 = new engine.CanvasRenderer(sharedPipeline)
+
+    nextPlan = planO0
+    const p1 = renderer1.compile('compile 1')
+    nextPlan = planO1
+    const p2 = renderer2.compile('compile 2')
+
+    assert.equal(resolvers.length, 2)
+    if (settleOrder === 'first-then-second') {
+      resolvers[0]()
+      await p1
+      resolvers[1]()
+      await p2
+    } else {
+      resolvers[1]()
+      await p2
+      resolvers[0]()
+      await p1
+    }
+
+    assert.equal(
+      sharedPipeline.createSurfaces,
+      originalCreateSurfaces,
+      `${settleOrder}: createSurfaces must be restored to the original method`
+    )
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(sharedPipeline, 'createSurfaces'),
+      false,
+      `${settleOrder}: prototype-inherited createSurfaces must not leave an own wrapper property`
+    )
+
+    sharedPipeline.graph.textures.clear()
+    sharedPipeline.createSurfaces()
+    assert.deepEqual(
+      [...sharedPipeline.graph.textures.keys()],
+      [],
+      `${settleOrder}: subsequent createSurfaces() must not inject stale texture keys`
+    )
+    assert.equal(origCalls, 1)
+  }
+})
+
+test('fused vec4 dynamic inputs create unique component uniform names and vec4f WGSL Params members', () => {
+  const osc1 = { type: 'Oscillator', min: 0.1, max: 0.4, speed: 1 }
+  const osc2 = { type: 'Oscillator', min: 0.6, max: 0.9, speed: 2 }
+
+  // 1. Dynamic array elements on vec4 scale get distinct component-indexed uniform names.
+  const arrayCompiled = compiledPlan([
+    { op: 'hydra.gradient', args: {}, from: null, temp: 0 },
+    { op: 'hydra.sum', args: { scale: [osc1, osc2, 1, 1] }, from: 0, temp: 1 }
+  ])
+  const arrayOut = buildHydraShaderOverrides(arrayCompiled)
+  const arrBindings = arrayOut.uniformBindings[1]
+  assert.equal(arrBindings.hydra_1_scale_0?.value, osc1, 'component 0 dynamic binding must not be overwritten')
+  assert.equal(arrBindings.hydra_1_scale_1?.value, osc2, 'component 1 dynamic binding must have its own name')
+  assert.match(arrayOut.shaderOverrides[1].sum.glsl, /vec4\(hydra_1_scale_0, hydra_1_scale_1, 1\.0, 1\.0\)/)
+  assert.match(arrayOut.shaderOverrides[1].sum.wgsl, /hydra_1_scale_0:\s*f32,/)
+  assert.match(arrayOut.shaderOverrides[1].sum.wgsl, /hydra_1_scale_1:\s*f32,/)
+
+  // 2. Single dynamic vec4 value declares vec4f in WGSL Params matching _hydra_sum's vec4f parameter.
+  const vecCompiled = compiledPlan([
+    { op: 'hydra.gradient', args: {}, from: null, temp: 0 },
+    { op: 'hydra.sum', args: { scale: osc1 }, from: 0, temp: 1 }
+  ])
+  const vecOut = buildHydraShaderOverrides(vecCompiled)
+  assert.match(vecOut.shaderOverrides[1].sum.glsl, /uniform vec4 hydra_1_scale;/)
+  assert.match(vecOut.shaderOverrides[1].sum.wgsl, /hydra_1_scale:\s*vec4f,/)
+})
+
+test('buildHydraShaderOverrides promotes downstream native targets in the same compile and skips demoted sources', () => {
+  // 1. Fresh multi-plan compile: Hydra writes o0, native plan reads o0 -> writes o1.
+  const freshMulti = {
+    plans: [
+      ...compiledPlan([{ op: 'hydra.gradient', args: {}, from: null, temp: 0 }], 'o0').plans,
+      ...compiledPlan([{ op: 'synth.perlin', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 1 }], 'o1').plans
+    ]
+  }
+  const fresh = buildHydraShaderOverrides(freshMulti, null)
+  assert.deepEqual(fresh.outputSurfaces, ['o0', 'o1'], 'same-compile native consumer of Hydra o0 must promote o1')
+  assert.deepEqual(fresh.preserveSurfaces, ['o1'], 'promoted downstream native target o1 must be preserved')
+
+  // 2. Demoted-source recompile: o0 was previously Hydra-promoted, now overwritten by native synth.solid,
+  // and plan 2 reads o0 natively into o1. Neither o0 nor o1 should be promoted.
+  const demotedMulti = {
+    plans: [
+      ...compiledPlan([{ op: 'synth.solid', args: {}, from: null, temp: 0 }], 'o0').plans,
+      ...compiledPlan([{ op: 'synth.perlin', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 1 }], 'o1').plans
+    ]
+  }
+  const previousPromoted = new Map([['o0', { format: 'rgba8' }]])
+  const demoted = buildHydraShaderOverrides(demotedMulti, previousPromoted)
+  assert.deepEqual(demoted.outputSurfaces, [], 'demoted native source o0 must not promote o1')
+  assert.equal(demoted.preserveSurfaces, undefined, 'demoted native source o0 must not preserve o1')
+
+  // 3. Same-compile overwrite demotion: Hydra writes o0, then native synth.solid overwrites o0
+  // without reading a promoted surface, then native synth.perlin reads o0 -> writes o1.
+  // o1 must not inherit Hydra promotion once o0's last writer is native.
+  const sameCompileOverwrite = {
+    plans: [
+      ...compiledPlan([{ op: 'hydra.gradient', args: {}, from: null, temp: 0 }], 'o0').plans,
+      ...compiledPlan([{ op: 'synth.solid', args: {}, from: null, temp: 1 }], 'o0').plans,
+      ...compiledPlan([{ op: 'synth.perlin', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 2 }], 'o1').plans
+    ]
+  }
+  const overwritten = buildHydraShaderOverrides(sameCompileOverwrite, null)
+  assert.deepEqual(overwritten.outputSurfaces, ['o0'], 'native overwrite of o0 must stop downstream o1 promotion')
+  assert.equal(overwritten.preserveSurfaces, undefined, 'native overwrite of o0 must not preserve o1')
+})
+
+test('compileWithHydraParity serializes overlapping compiles per renderer so queued compiles match sequential promotion and backups', async () => {
+  const textures = new Map([
+    ['global_o0_read', { format: 'rgba16f', width: 4, height: 4, value: 'initial' }],
+    ['global_o0_write', { format: 'rgba16f', width: 4, height: 4, value: 'initial' }],
+    ['global_o1_read', { format: 'rgba16f', width: 4, height: 4, value: 'initial' }],
+    ['global_o1_write', { format: 'rgba16f', width: 4, height: 4, value: 'initial' }]
+  ])
+  const observedCreateSurfaces = []
+  const pipeline = {
+    graph: { textures: new Map(), passes: [] },
+    surfaces: new Map([
+      ['o0', { read: 'global_o0_read', write: 'global_o0_write' }],
+      ['o1', { read: 'global_o1_read', write: 'global_o1_write' }]
+    ]),
+    backend: {
+      getName: () => 'WebGL2',
+      textures,
+      createTexture(name, spec) {
+        textures.set(name, { ...spec, value: null })
+      },
+      copyTexture(src, dst) {
+        const s = textures.get(src)
+        const d = textures.get(dst)
+        if (s && d) d.value = s.value
+      },
+      destroyTexture(name) {
+        textures.delete(name)
+      }
+    },
+    createSurfaces() {
+      const formats = {}
+      for (const s of ['o0', 'o1']) {
+        const fmt = this.graph.textures.get(`global_${s}`)?.format || 'rgba16f'
+        formats[s] = fmt
+        textures.set(`global_${s}_read`, { format: fmt, width: 4, height: 4, value: textures.get(`global_${s}_read`)?.value ?? null })
+        textures.set(`global_${s}_write`, { format: fmt, width: 4, height: 4, value: null })
+        this.surfaces.set(s, { read: `global_${s}_read`, write: `global_${s}_write` })
+      }
+      observedCreateSurfaces.push(formats)
+    }
+  }
+
+  let releaseFirst
+  class CanvasRenderer {
+    constructor() {
+      this.pipeline = pipeline
+      this._queue = null
+    }
+    compile(source) {
+      const run = async () => {
+        if (source === 'FAIL_FIRST') {
+          throw new Error('first compile rejected')
+        }
+        if (source === 'HYDRA_A') {
+          await new Promise(resolve => { releaseFirst = resolve })
+          this.pipeline.graph.textures = new Map()
+          this.pipeline.createSurfaces()
+          return this.pipeline
+        }
+        this.pipeline.graph.textures = new Map()
+        this.pipeline.createSurfaces()
+        return this.pipeline
+      }
+      const pending = this._queue ? this._queue.then(run, run) : run()
+      this._queue = pending
+      pending.then(
+        () => { if (this._queue === pending) this._queue = null },
+        () => { if (this._queue === pending) this._queue = null }
+      )
+      return pending
+    }
+  }
+
+  const engine = {
+    CanvasRenderer,
+    compile(source) {
+      if (source === 'HYDRA_A') {
+        return compiledPlan([{ op: 'hydra.solid', args: {}, from: null, temp: 0 }], 'o0')
+      }
+      if (source === 'NATIVE_B') {
+        return compiledPlan([{ op: 'filter.invert', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0 }], 'o1')
+      }
+      return compiledPlan([{ op: 'hydra.solid', args: {}, from: null, temp: 0 }], 'o0')
+    }
+  }
+
+  installHydraCompiler(engine)
+  const renderer = new engine.CanvasRenderer()
+
+  const pA = renderer.compile('HYDRA_A')
+  const pB = renderer.compile('NATIVE_B')
+  assert.equal(typeof releaseFirst, 'function', 'first compile must start immediately')
+  releaseFirst()
+  await pA
+  await pB
+
+  assert.deepEqual(
+    observedCreateSurfaces[0],
+    { o0: 'rgba8', o1: 'rgba16f' },
+    'compileA createSurfaces must observe compileA surface specs rather than queued compileB'
+  )
+  assert.equal(
+    textures.get('global_o0_read').format,
+    'rgba8',
+    'o0 must remain promoted to rgba8 while read by queued native compileB'
+  )
+  assert.equal(
+    textures.get('global_o1_read').format,
+    'rgba8',
+    'queued native compileB reading Hydra-promoted o0 must promote o1 to rgba8'
+  )
+
+  // A rejected first compile must not block or poison a queued second compile.
+  const pFail = renderer.compile('FAIL_FIRST')
+  const pOk = renderer.compile('HYDRA_AFTER_FAIL')
+  await assert.rejects(() => pFail, /first compile rejected/)
+  assert.equal(await pOk, pipeline)
+  assert.equal(textures.get('global_o0_read').format, 'rgba8')
+})
+
+test('compileWithHydraParity serializes queued Hydra-then-Hydra compiles on the same renderer preserving read surface data and formats', async () => {
+  const textures = new Map([
+    ['global_o0_read', { format: 'rgba16f', width: 4, height: 4, value: 'initial-o0' }],
+    ['global_o0_write', { format: 'rgba16f', width: 4, height: 4, value: null }],
+    ['global_o1_read', { format: 'rgba16f', width: 4, height: 4, value: 'initial-o1' }],
+    ['global_o1_write', { format: 'rgba16f', width: 4, height: 4, value: null }]
+  ])
+  const observedCreateSurfaces = []
+  const pipeline = {
+    graph: { textures: new Map(), passes: [] },
+    surfaces: new Map([
+      ['o0', { read: 'global_o0_read', write: 'global_o0_write' }],
+      ['o1', { read: 'global_o1_read', write: 'global_o1_write' }]
+    ]),
+    backend: {
+      getName: () => 'WebGL2',
+      textures,
+      createTexture(name, spec) {
+        textures.set(name, { ...spec, value: null })
+      },
+      copyTexture(src, dst) {
+        const s = textures.get(src)
+        const d = textures.get(dst)
+        if (s && d) d.value = s.value
+      },
+      destroyTexture(name) {
+        textures.delete(name)
+      }
+    },
+    createSurfaces() {
+      const formats = {}
+      for (const s of ['o0', 'o1']) {
+        const fmt = this.graph.textures.get(`global_${s}`)?.format || 'rgba16f'
+        formats[s] = fmt
+        const existing = textures.get(`global_${s}_read`)
+        if (!existing || existing.format !== fmt) {
+          textures.set(`global_${s}_read`, { format: fmt, width: 4, height: 4, value: null })
+          textures.set(`global_${s}_write`, { format: fmt, width: 4, height: 4, value: null })
+          this.surfaces.set(s, { read: `global_${s}_read`, write: `global_${s}_write` })
+        }
+      }
+      observedCreateSurfaces.push(formats)
+    }
+  }
+
+  let releaseFirst
+  class CanvasRenderer {
+    constructor() {
+      this.pipeline = pipeline
+      this._queue = null
+    }
+    compile(source) {
+      const run = async () => {
+        if (source === 'HYDRA_FIRST') {
+          await new Promise(resolve => { releaseFirst = resolve })
+          this.pipeline.graph.textures = new Map()
+          this.pipeline.createSurfaces()
+          // Simulate frame rendered onto promoted o0 before queued second compile runs.
+          textures.get('global_o0_read').value = 'hydra-frame-1'
+          return this.pipeline
+        }
+        this.pipeline.graph.textures = new Map()
+        this.pipeline.createSurfaces()
+        return this.pipeline
+      }
+      const pending = this._queue ? this._queue.then(run, run) : run()
+      this._queue = pending
+      pending.then(
+        () => { if (this._queue === pending) this._queue = null },
+        () => { if (this._queue === pending) this._queue = null }
+      )
+      return pending
+    }
+  }
+
+  const engine = {
+    CanvasRenderer,
+    compile(source) {
+      if (source === 'HYDRA_FIRST') {
+        return compiledPlan([{ op: 'hydra.solid', args: {}, from: null, temp: 0 }], 'o0')
+      }
+      return compiledPlan([{ op: 'hydra.src', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0 }], 'o1')
+    }
+  }
+
+  installHydraCompiler(engine)
+  const renderer = new engine.CanvasRenderer()
+
+  const p1 = renderer.compile('HYDRA_FIRST')
+  const p2 = renderer.compile('HYDRA_SECOND')
+  assert.equal(typeof releaseFirst, 'function', 'first Hydra compile must start immediately')
+  releaseFirst()
+  await p1
+  await p2
+
+  assert.deepEqual(
+    observedCreateSurfaces,
+    [
+      { o0: 'rgba8', o1: 'rgba16f' },
+      { o0: 'rgba8', o1: 'rgba8' }
+    ],
+    'first Hydra compile must observe its own surface specs and queued second Hydra compile must retain o0 while promoting o1'
+  )
+  assert.equal(textures.get('global_o0_read').format, 'rgba8')
+  assert.equal(textures.get('global_o0_read').value, 'hydra-frame-1', 'queued second Hydra compile must preserve o0 read data')
+  assert.equal(textures.get('global_o1_read').format, 'rgba8')
+})
+

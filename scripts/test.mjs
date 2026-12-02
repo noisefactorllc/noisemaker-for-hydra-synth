@@ -10,11 +10,13 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { Buffer } from 'node:buffer'
 import { cleanupScratchBundle, LEGACY_BUNDLE, materializeLegacyBundle } from './upstream-bundle.mjs'
-import { TOTAL_CASES } from './ci-gate.mjs'
+import { evaluateSweep, parseSummary, TOTAL_CASES } from './ci-gate.mjs'
+import { deriveSweepCaseIds } from './sweep-case-set.mjs'
 import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const CHROME_CANDIDATES = process.env.CHROME ? [process.env.CHROME] : [
   process.env.CHROME_BIN,
@@ -25,31 +27,37 @@ const CHROME_CANDIDATES = process.env.CHROME ? [process.env.CHROME] : [
   '/usr/bin/chromium-browser',
   '/snap/bin/chromium'
 ].filter(Boolean)
-const CHROME = CHROME_CANDIDATES.find(p => {
-  try {
-    if (statSync(p).isFile() && accessSync(p, constants.X_OK) === undefined) return true
-    console.error(`[test] Chrome candidate not an executable file: ${p}`)
-    return false
-  } catch (_e) { return false }
-})
-if (!CHROME) {
-  if (process.env.CHROME) {
-    console.error(`[test] CHROME is set but not an executable file: ${process.env.CHROME}. Refusing to fall through to another candidate.`)
-  } else {
-    console.error(`No executable Chrome found. Tried: ${CHROME_CANDIDATES.join(', ')}. Set CHROME=<path>.`)
-  }
-  process.exit(1)
-}
-console.log(`[test] using Chrome binary: ${CHROME}`)
-// A sandboxed host may only serve on an allow-listed loopback range; the
-// first bindable entry of HOST_PORTS wins; the ephemeral port (0) is the
-// final fallback. Same policy as scripts/ci-gate.mjs. An explicit PORT env
-// still pins the server port.
-const PORT = process.env.PORT ? Number(process.env.PORT) : await pickFreePort()
+
 const SWEEPS = [
   { url: '/dev-noisemaker/pixel-parity.html', name: 'pixel-parity-64x64', expectPass: TOTAL_CASES },
   { url: '/dev-noisemaker/pixel-parity.html?w=96&h=48', name: 'pixel-parity-96x48', expectPass: TOTAL_CASES }
 ]
+
+export function evaluateTestSweep(domText, totalCases = TOTAL_CASES, expectedIds = deriveSweepCaseIds()) {
+  const summary = parseSummary(domText)
+  const { passed, reasons } = evaluateSweep(summary, totalCases, expectedIds)
+  return { summary, passed, reasons }
+}
+
+function resolveChrome() {
+  const chrome = CHROME_CANDIDATES.find(p => {
+    try {
+      if (statSync(p).isFile() && accessSync(p, constants.X_OK) === undefined) return true
+      console.error(`[test] Chrome candidate not an executable file: ${p}`)
+      return false
+    } catch (_e) { return false }
+  })
+  if (!chrome) {
+    if (process.env.CHROME) {
+      console.error(`[test] CHROME is set but not an executable file: ${process.env.CHROME}. Refusing to fall through to another candidate.`)
+    } else {
+      console.error(`No executable Chrome found. Tried: ${CHROME_CANDIDATES.join(', ')}. Set CHROME=<path>.`)
+    }
+    process.exit(1)
+  }
+  console.log(`[test] using Chrome binary: ${chrome}`)
+  return chrome
+}
 
 function pickFreePort() {
   const allowed = (process.env.HOST_PORTS || '').split(',').map(Number).filter(n => Number.isInteger(n) && n > 0).concat(0)
@@ -70,17 +78,17 @@ function pickFreePort() {
   })
 }
 
-function startServer() {
+function startServer(port) {
   // Installs use --bin-links=false, so no http-server binary exists; run it
   // through node directly from the installed dependency.
   const proc = spawn(process.execPath,
     [join(process.cwd(), 'node_modules', 'http-server', 'bin', 'http-server'),
-      '-p', String(PORT), '-s'],
+      '-p', String(port), '-s'],
     { stdio: ['ignore', 'pipe', 'pipe'] })
   return proc
 }
 
-async function waitForServer(timeoutMs = 5000) {
+async function waitForServer(port, timeoutMs = 5000) {
   // The served page must byte-match the checkout's sweep page, so a foreign
   // server that happens to bind the chosen port cannot pass this probe
   // (same identity check as scripts/ci-gate.mjs).
@@ -88,11 +96,11 @@ async function waitForServer(timeoutMs = 5000) {
   const t0 = Date.now()
   while (Date.now() - t0 < timeoutMs) {
     try {
-      const r = await fetch(`http://localhost:${PORT}/dev-noisemaker/pixel-parity.html`)
+      const r = await fetch(`http://localhost:${port}/dev-noisemaker/pixel-parity.html`)
       if (r.ok) {
         const body = Buffer.from(await r.arrayBuffer())
         if (!body.equals(localPage)) {
-          throw new Error(`port ${PORT} is serving foreign content — refusing to run the sweep against it`)
+          throw new Error(`port ${port} is serving foreign content — refusing to run the sweep against it`)
         }
         return
       }
@@ -101,10 +109,10 @@ async function waitForServer(timeoutMs = 5000) {
     }
     await new Promise(r => setTimeout(r, 200))
   }
-  throw new Error(`Server didn't come up on port ${PORT}`)
+  throw new Error(`Server didn't come up on port ${port}`)
 }
 
-function runChromeDump(url) {
+function runChromeDump(chrome, port, url) {
   // Per-dump standalone child (scripts/chrome-dump.mjs), the same entrypoint
   // the strict gate uses: fresh profile dir per dump, mock keychain on macOS,
   // CDN-through-proxy with loopback bypass, and a DOM-complete acceptance — on macOS hosts
@@ -120,8 +128,8 @@ function runChromeDump(url) {
   const tmp = mkdtempSync(join(scratchRoot, 'hydra-test-'))
   const out = join(tmp, 'dom.html')
   const dumpTimeout = Number(process.env.HYDRA_TEST_DUMP_TIMEOUT) || 900000
-  const childArgs = [join(process.cwd(), 'scripts', 'chrome-dump.mjs'), CHROME,
-    `http://localhost:${PORT}${url}`, String(dumpTimeout), out,
+  const childArgs = [join(process.cwd(), 'scripts', 'chrome-dump.mjs'), chrome,
+    `http://localhost:${port}${url}`, String(dumpTimeout), out,
     process.env.HYDRA_TEST_CHROME_ARGS || '']
   const childOpts = { encoding: 'utf8', timeout: dumpTimeout + 120000, killSignal: 'SIGKILL' }
   try {
@@ -142,58 +150,60 @@ function runChromeDump(url) {
   }
 }
 
-function parseSummary(domText) {
-  // Each sweep page emits a final line like:
-  //   `=== 51 ok, 0 fail / 51 total ===`
-  // and individual `FAIL ...` lines. Pull both out of the log div content.
-  const logMatch = domText.match(/<div id="log">([\s\S]*?)<\/div>\s*<script/)
-  if (!logMatch) return { ok: 0, fail: 0, failures: [] }
-  // Strip nested div tags to get the text.
-  const text = logMatch[1].replace(/<[^>]*>/g, '\n')
-  const summaryMatch = text.match(/===\s*(\d+)\s*ok,\s*(\d+)\s*fail/)
-  const failures = [...text.matchAll(/^(?:FAIL|THROW)\s+([^\n]+)/gm)].map(m => m[1].trim())
-  if (!summaryMatch) return { ok: 0, fail: failures.length, failures, raw: text.slice(-500) }
-  return {
-    ok: parseInt(summaryMatch[1], 10),
-    fail: parseInt(summaryMatch[2], 10),
-    failures
+async function main() {
+  const chrome = resolveChrome()
+  // A sandboxed host may only serve on an allow-listed loopback range; the
+  // first bindable entry of HOST_PORTS wins; the ephemeral port (0) is the
+  // final fallback. Same policy as scripts/ci-gate.mjs. An explicit PORT env
+  // still pins the server port.
+  const port = process.env.PORT ? Number(process.env.PORT) : await pickFreePort()
+  const expectedIds = deriveSweepCaseIds()
+  if (expectedIds.length !== TOTAL_CASES) {
+    throw new Error(`derived expected case-id set has ${expectedIds.length} ids != TOTAL_CASES ${TOTAL_CASES}`)
   }
-}
 
-let server, exitCode = 0
-// The retained upstream Hydra comparison bundle is materialized by the
-// shared pinned helper (scripts/upstream-bundle.mjs): identical bytes and
-// SHA-256 pin as the strict gate, bootstrapping the remote on a bare
-// checkout.
-let addedUpstream = false
-try {
-  addedUpstream = materializeLegacyBundle('[test]').addedUpstream
-  console.log(`[test] starting http-server on port ${PORT}`)
-  server = startServer()
-  await waitForServer()
+  let server, exitCode = 0
+  // The retained upstream Hydra comparison bundle is materialized by the
+  // shared pinned helper (scripts/upstream-bundle.mjs): identical bytes and
+  // SHA-256 pin as the strict gate, bootstrapping the remote on a bare
+  // checkout.
+  let addedUpstream = false
+  try {
+    addedUpstream = materializeLegacyBundle('[test]').addedUpstream
+    console.log(`[test] starting http-server on port ${port}`)
+    server = startServer(port)
+    await waitForServer(port)
 
-  for (const { url, name, expectPass } of SWEEPS) {
-    console.log(`\n[test] ${name}: GET ${url}`)
-    const dom = runChromeDump(url)
-    const { ok, fail, failures } = parseSummary(dom)
-    const passed = fail === 0 && ok >= expectPass
-    console.log(`[test] ${name}: ${ok} ok, ${fail} fail (expected >= ${expectPass} ok, 0 fail)`)
-    if (failures.length > 0) {
-      console.log('[test] failures:')
-      for (const f of failures.slice(0, 10)) console.log(`         ${f}`)
+    for (const { url, name, expectPass } of SWEEPS) {
+      console.log(`\n[test] ${name}: GET ${url}`)
+      const dom = runChromeDump(chrome, port, url)
+      const { summary, passed, reasons } = evaluateTestSweep(dom, expectPass, expectedIds)
+      const { ok, fail, total, failures, perCaseCount } = summary
+      console.log(`[test] ${name}: ${ok ?? 0} ok, ${fail ?? 0} fail / ${total ?? 0} total (${perCaseCount} per-case lines, expected ${expectPass})`)
+      if (failures.length > 0) {
+        console.log('[test] failures:')
+        for (const f of failures.slice(0, 10)) console.log(`         ${f}`)
+      }
+      if (!passed) {
+        for (const reason of reasons) console.log(`[test] FAIL: ${reason}`)
+        exitCode = 1
+      }
     }
-    if (!passed) exitCode = 1
-  }
 
-  console.log(exitCode === 0
-    ? '\n[test] ALL GREEN'
-    : '\n[test] FAILURES — see above')
-} catch (err) {
-  console.error('[test] error:', err)
-  exitCode = 2
-} finally {
-  if (server) server.kill('SIGTERM')
-  rmSync(LEGACY_BUNDLE, { force: true })
-  if (addedUpstream) spawnSync('git', ['remote', 'remove', 'upstream'], { encoding: 'utf8' })
+    console.log(exitCode === 0
+      ? '\n[test] ALL GREEN'
+      : '\n[test] FAILURES — see above')
+  } catch (err) {
+    console.error('[test] error:', err)
+    exitCode = 2
+  } finally {
+    if (server) server.kill('SIGTERM')
+    rmSync(LEGACY_BUNDLE, { force: true })
+    if (addedUpstream) spawnSync('git', ['remote', 'remove', 'upstream'], { encoding: 'utf8' })
+  }
+  process.exit(exitCode)
 }
-process.exit(exitCode)
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main()
+}

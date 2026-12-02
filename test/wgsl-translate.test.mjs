@@ -423,3 +423,19 @@ test('fused translation rejects dynamic uniform names the engine cannot pack', (
   })
   assert.match(wgsl, /hydra_1_angle: f32,/)
 })
+
+test('translateFusedProgram emits translated WGSL struct member types from uniformTypes', () => {
+  const fused = `void main() {
+  vec2 _st = vec2(gl_FragCoord.x, resolution.y - gl_FragCoord.y) / resolution.xy;
+  fragColor = hydra_1_scale * hydra_1_gain;
+}
+`
+  const wgsl = translateFusedProgram(fused, {
+    textureInputs: ['inputTex', 'prevBuffer'],
+    uniformNames: ['hydra_1_scale', 'hydra_1_gain'],
+    uniformTypes: { hydra_1_scale: 'vec4', hydra_1_gain: 'float' }
+  })
+  lintWgsl(wgsl, 'fused-vec4-uniform')
+  assert.match(wgsl, /hydra_1_scale: vec4f,/)
+  assert.match(wgsl, /hydra_1_gain: f32,/)
+})

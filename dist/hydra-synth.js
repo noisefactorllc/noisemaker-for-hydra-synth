@@ -1120,16 +1120,24 @@ var HydraEffects = (() => {
   var _engineModule = null;
   var _engineCDN = null;
   var _enginePromise = null;
+  function cdnMismatchError(activeCdn, requestedCdn) {
+    return new Error(
+      `loadEngine: already loaded from ${activeCdn}; cannot reload from ${requestedCdn}. The engine is a singleton; use a fresh page to switch.`
+    );
+  }
   async function loadEngine(cdn = DEFAULT_CDN) {
     if (_engineModule) {
       if (_engineCDN !== cdn) {
-        throw new Error(
-          `loadEngine: already loaded from ${_engineCDN}; cannot reload from ${cdn}. The engine is a singleton; use a fresh page to switch.`
-        );
+        throw cdnMismatchError(_engineCDN, cdn);
       }
       return _engineModule;
     }
-    if (_enginePromise) return _enginePromise;
+    if (_enginePromise) {
+      if (_engineCDN !== cdn) {
+        throw cdnMismatchError(_engineCDN, cdn);
+      }
+      return _enginePromise;
+    }
     const url = `${cdn}/noisemaker-shaders-core.esm.min.js`;
     _engineCDN = cdn;
     _enginePromise = import(url).then((mod) => {
@@ -1543,7 +1551,7 @@ ${members}
     }
     return out.join("\n");
   }
-  function translateFusedProgram(fusedGlsl, { textureInputs, uniformNames }) {
+  function translateFusedProgram(fusedGlsl, { textureInputs, uniformNames, uniformTypes = {} }) {
     for (const name of uniformNames || []) {
       if (/^(?:_|pad)/i.test(name)) {
         throw new Error(`fused WGSL translation: dynamic uniform '${name}' would be unpacked as struct padding by the engine's parseWgslStructByteLayout`);
@@ -1551,7 +1559,7 @@ ${members}
     }
     const uniforms = [];
     for (const name of uniformNames || []) {
-      uniforms.push({ name, wgsl: "f32" });
+      uniforms.push({ name, wgsl: glslTypeToWgsl(uniformTypes[name] || "float") });
     }
     uniforms.push({ name: "resolution", wgsl: "vec2f" });
     uniforms.push({ name: "time", wgsl: "f32" });
@@ -1942,6 +1950,8 @@ ${tmpl.body(fnName, callArgs, sampler1, sampler2)}
   );
   var INSTALLED = Symbol("hydraCompilerInstalled");
   var PROMOTED_SURFACES = /* @__PURE__ */ new WeakMap();
+  var CREATE_SURFACES_WRAPPERS = /* @__PURE__ */ new WeakMap();
+  var COMPILE_QUEUES = /* @__PURE__ */ new WeakMap();
   var surfaceBackupIndex = 0;
   var HYDRA_SURFACE_SPEC = Object.freeze({
     width: "screen",
@@ -2009,9 +2019,9 @@ ${tmpl.body(fnName, callArgs, sampler1, sampler2)}
     }
     if (Array.isArray(resolved)) {
       if (!/^vec[234]$/.test(type)) throw new Error(`Unsupported Hydra input type '${type}'`);
-      return `${type}(${resolved.map((item) => valueLiteral(
+      return `${type}(${resolved.map((item, index) => valueLiteral(
         item,
-        { type: "float", name: input.name },
+        { type: "float", name: `${input.name}_${index}`, min: input.min, max: input.max },
         temp,
         bindings,
         bindingTypes
@@ -2134,7 +2144,7 @@ void main() {
   fragColor = _hydra_node_${finalTemp}(_st);
 }
 `;
-    return { glsl, uniformBindings };
+    return { glsl, uniformBindings, bindingTypes };
   }
   function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
     const shaderOverrides = {};
@@ -2142,6 +2152,9 @@ void main() {
     const preserveSurfaces = [];
     const retainSurfaces = [];
     const uniformBindings = {};
+    const effectivePromoted = new Set(
+      promotedSurfaces instanceof Map ? promotedSurfaces.keys() : promotedSurfaces || []
+    );
     for (const plan of compiled?.plans || []) {
       const chain = plan.chain || [];
       const writeStep = [...chain].reverse().find((step) => step.op === "_write");
@@ -2164,6 +2177,7 @@ void main() {
       const finalStep = steps.get(finalTemp);
       if (finalStep && effectName(finalStep)) {
         outputSurfaces.push(output);
+        effectivePromoted.add(output);
         for (const step of steps.values()) {
           const name = effectName(step);
           if (!name) continue;
@@ -2173,11 +2187,16 @@ void main() {
             }
           }
         }
-      } else if (promotedSurfaces && output && !outputSurfaces.includes(output)) {
-        const readsPromotedSurface = (plan.chain || []).some((step) => step.op !== "_write" && Object.values(step.args || {}).some((value) => value?.kind === "output" && promotedSurfaces.has(value.name)));
+      } else if (output) {
+        const readsPromotedSurface = (plan.chain || []).some((step) => step.op !== "_write" && Object.values(step.args || {}).some((value) => value?.kind === "output" && effectivePromoted.has(value.name)));
         if (readsPromotedSurface) {
-          outputSurfaces.push(output);
-          preserveSurfaces.push(output);
+          if (!outputSurfaces.includes(output)) {
+            outputSurfaces.push(output);
+            preserveSurfaces.push(output);
+          }
+          effectivePromoted.add(output);
+        } else {
+          effectivePromoted.delete(output);
         }
       }
       try {
@@ -2188,7 +2207,8 @@ void main() {
         try {
           override.wgsl = translateFusedProgram(fused.glsl, {
             textureInputs: hydraPassTextureInputs(final.effect),
-            uniformNames: Object.keys(fused.uniformBindings)
+            uniformNames: Object.keys(fused.uniformBindings),
+            uniformTypes: fused.bindingTypes
           });
         } catch (_) {
         }
@@ -2224,6 +2244,14 @@ void main() {
     }
     return merged;
   }
+  function destroyBackups(backend, backups) {
+    for (const backup of backups) {
+      try {
+        backend?.destroyTexture?.(backup.name);
+      } catch (_) {
+      }
+    }
+  }
   function backupSurfaceRead(pipeline, surface) {
     const { backend } = pipeline;
     const state = pipeline.surfaces.get(surface);
@@ -2238,18 +2266,21 @@ void main() {
       format: texture.format,
       usage: ["render", "sample", "copySrc", "copyDst"]
     });
-    backend.copyTexture(state.read, name);
+    try {
+      backend.copyTexture(state.read, name);
+    } catch (error) {
+      try {
+        backend.destroyTexture?.(name);
+      } catch (_) {
+      }
+      throw error;
+    }
     return { name, surface };
   }
   function reconcileSurfaceFormats(renderer, outputSurfaces, preserveSurfaces = [], retainSurfaces = [], preBackups = []) {
     const pipeline = renderer.pipeline;
     if (!pipeline?.graph?.textures || !pipeline.backend?.textures || !pipeline.surfaces) {
-      for (const backup of preBackups) {
-        try {
-          pipeline?.backend?.destroyTexture?.(backup.name);
-        } catch (_) {
-        }
-      }
+      destroyBackups(pipeline?.backend, preBackups);
       return;
     }
     const promoted = new Set(outputSurfaces);
@@ -2281,25 +2312,34 @@ void main() {
         pipeline.graph.textures.delete(key);
       }
     }
-    let recreate = false;
     const backups = [...preBackups];
-    for (const surface of touched) {
-      const state = pipeline.surfaces.get(surface);
-      if (!state) continue;
-      const key = `global_${surface}`;
-      const desired = pipeline.graph.textures.get(key)?.format || "rgba16f";
-      const actual = pipeline.backend.textures.get(state.read)?.format;
-      if (actual === desired) continue;
-      if (preserve.has(surface) && pipeline.backend.getName?.() === "WebGPU") {
-        const base = current.get(surface) || HYDRA_SURFACE_SPEC;
-        const retained = { ...base, format: actual };
-        pipeline.graph.textures.set(key, retained);
-        current.set(surface, retained);
-        continue;
+    const surfacesToMigrate = [];
+    try {
+      for (const surface of touched) {
+        const state = pipeline.surfaces.get(surface);
+        if (!state) continue;
+        const key = `global_${surface}`;
+        const desired = pipeline.graph.textures.get(key)?.format || "rgba16f";
+        const actual = pipeline.backend.textures.get(state.read)?.format;
+        if (actual === desired) continue;
+        if (preserve.has(surface) && pipeline.backend.getName?.() === "WebGPU") {
+          const base = current.get(surface) || HYDRA_SURFACE_SPEC;
+          const retained = { ...base, format: actual };
+          pipeline.graph.textures.set(key, retained);
+          current.set(surface, retained);
+          continue;
+        }
+        if (preserve.has(surface) && !backups.some((b) => b.surface === surface)) {
+          backups.push(backupSurfaceRead(pipeline, surface));
+        }
+        surfacesToMigrate.push({ surface, state });
       }
-      if (preserve.has(surface) && !backups.some((b) => b.surface === surface)) {
-        backups.push(backupSurfaceRead(pipeline, surface));
-      }
+    } catch (error) {
+      destroyBackups(pipeline.backend, backups);
+      throw error;
+    }
+    let recreate = false;
+    for (const { surface, state } of surfacesToMigrate) {
       try {
         pipeline.backend.destroyTexture(state.read);
       } catch (_) {
@@ -2320,12 +2360,7 @@ void main() {
           pipeline.backend.copyTexture(backup.name, state.read);
         }
       } finally {
-        for (const backup of backups) {
-          try {
-            pipeline.backend.destroyTexture(backup.name);
-          } catch (_) {
-          }
-        }
+        destroyBackups(pipeline.backend, backups);
       }
     } else if (backups.length > 0) {
       try {
@@ -2336,12 +2371,7 @@ void main() {
           }
         }
       } finally {
-        for (const backup of backups) {
-          try {
-            pipeline.backend.destroyTexture(backup.name);
-          } catch (_) {
-          }
-        }
+        destroyBackups(pipeline.backend, backups);
       }
     }
     PROMOTED_SURFACES.set(renderer, current);
@@ -2370,7 +2400,7 @@ void main() {
     if (prototype[INSTALLED]) return engine;
     const compile = prototype.compile;
     Object.defineProperty(prototype, INSTALLED, { value: true });
-    prototype.compile = async function compileWithHydraParity(source, options = {}) {
+    async function runCompileWithHydraParity(source, options = {}) {
       const compiled = engine.compile(source, options);
       const previous = PROMOTED_SURFACES.get(this) || /* @__PURE__ */ new Map();
       const hydra = buildHydraShaderOverrides(compiled, previous);
@@ -2406,34 +2436,60 @@ void main() {
       let restoreCreateSurfaces = null;
       if (existingPipeline) {
         if (existingPipeline.surfaces && existingPipeline.backend?.textures) {
-          for (const surface of existingPipeline.surfaces.keys()) {
-            const state = existingPipeline.surfaces.get(surface);
-            if (!state) continue;
-            const actual = existingPipeline.backend.textures.get(state.read)?.format;
-            const desired = current.get(surface)?.format || "rgba16f";
-            if (actual && actual !== desired && preserve.has(surface)) {
-              backups.push(backupSurfaceRead(existingPipeline, surface));
-            }
-          }
-        }
-        const origCreateSurfaces = existingPipeline.createSurfaces;
-        if (typeof origCreateSurfaces === "function") {
-          const hadOwnProperty = Object.prototype.hasOwnProperty.call(existingPipeline, "createSurfaces");
-          const createSurfacesWithHydraParity = function() {
-            if (this.graph?.textures) {
-              for (const [surface, spec] of current) {
-                this.graph.textures.set(`global_${surface}`, spec);
+          try {
+            for (const surface of existingPipeline.surfaces.keys()) {
+              const state = existingPipeline.surfaces.get(surface);
+              if (!state) continue;
+              const actual = existingPipeline.backend.textures.get(state.read)?.format;
+              const desired = current.get(surface)?.format || "rgba16f";
+              if (actual && actual !== desired && preserve.has(surface)) {
+                backups.push(backupSurfaceRead(existingPipeline, surface));
               }
             }
-            return origCreateSurfaces.call(this);
-          };
-          existingPipeline.createSurfaces = createSurfacesWithHydraParity;
+          } catch (error) {
+            destroyBackups(existingPipeline.backend, backups);
+            throw error;
+          }
+        }
+        if (typeof existingPipeline.createSurfaces === "function") {
+          let wrapperState = CREATE_SURFACES_WRAPPERS.get(existingPipeline);
+          if (!wrapperState) {
+            const origCreateSurfaces = existingPipeline.createSurfaces;
+            const hadOwnProperty = Object.prototype.hasOwnProperty.call(existingPipeline, "createSurfaces");
+            const activeSpecs = [];
+            const createSurfacesWithHydraParity = function() {
+              if (this.graph?.textures && activeSpecs.length > 0) {
+                const latest = activeSpecs[activeSpecs.length - 1];
+                for (const [surface, spec] of latest) {
+                  this.graph.textures.set(`global_${surface}`, spec);
+                }
+              }
+              return origCreateSurfaces.call(this);
+            };
+            wrapperState = {
+              origCreateSurfaces,
+              hadOwnProperty,
+              wrapper: createSurfacesWithHydraParity,
+              activeSpecs
+            };
+            CREATE_SURFACES_WRAPPERS.set(existingPipeline, wrapperState);
+            existingPipeline.createSurfaces = createSurfacesWithHydraParity;
+          }
+          wrapperState.activeSpecs.push(current);
+          let restored = false;
           restoreCreateSurfaces = () => {
-            if (existingPipeline.createSurfaces === createSurfacesWithHydraParity) {
-              if (hadOwnProperty) {
-                existingPipeline.createSurfaces = origCreateSurfaces;
-              } else {
-                delete existingPipeline.createSurfaces;
+            if (restored) return;
+            restored = true;
+            const idx = wrapperState.activeSpecs.lastIndexOf(current);
+            if (idx >= 0) wrapperState.activeSpecs.splice(idx, 1);
+            if (wrapperState.activeSpecs.length === 0) {
+              CREATE_SURFACES_WRAPPERS.delete(existingPipeline);
+              if (existingPipeline.createSurfaces === wrapperState.wrapper) {
+                if (wrapperState.hadOwnProperty) {
+                  existingPipeline.createSurfaces = wrapperState.origCreateSurfaces;
+                } else {
+                  delete existingPipeline.createSurfaces;
+                }
               }
             }
           };
@@ -2453,21 +2509,15 @@ void main() {
       } finally {
         if (restoreCreateSurfaces) restoreCreateSurfaces();
         if (!succeeded) {
-          for (const backup of backups) {
-            existingPipeline?.backend?.destroyTexture?.(backup.name);
-          }
+          destroyBackups(existingPipeline?.backend, backups);
         }
       }
       if (!pipeline || this.pipeline !== pipeline) {
-        for (const backup of backups) {
-          existingPipeline?.backend?.destroyTexture?.(backup.name);
-        }
+        destroyBackups(existingPipeline?.backend, backups);
         return pipeline;
       }
       if (existingPipeline && existingPipeline !== pipeline) {
-        for (const backup of backups) {
-          existingPipeline?.backend?.destroyTexture?.(backup.name);
-        }
+        destroyBackups(existingPipeline?.backend, backups);
         backups.length = 0;
       }
       applyUniformBindings(pipeline, hydra.uniformBindings);
@@ -2479,6 +2529,19 @@ void main() {
         backups
       );
       return pipeline;
+    }
+    prototype.compile = function compileWithHydraParity(source, options = {}) {
+      const run = () => runCompileWithHydraParity.call(this, source, options);
+      const previousQueue = COMPILE_QUEUES.get(this);
+      const pending = previousQueue ? previousQueue.then(run, run) : run();
+      const tail = pending.then(() => {
+      }, () => {
+      });
+      COMPILE_QUEUES.set(this, tail);
+      tail.then(() => {
+        if (COMPILE_QUEUES.get(this) === tail) COMPILE_QUEUES.delete(this);
+      });
+      return pending;
     };
     return engine;
   }
