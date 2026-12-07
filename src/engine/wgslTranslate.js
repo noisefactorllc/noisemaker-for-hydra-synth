@@ -40,7 +40,7 @@ const GLSL_TYPE_TO_WGSL = {
   float: 'f32',
   int: 'i32',
   uint: 'u32',
-  bool: 'u32',
+  bool: 'bool',
   vec2: 'vec2f',
   vec3: 'vec3f',
   vec4: 'vec4f',

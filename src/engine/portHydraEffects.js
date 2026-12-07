@@ -96,7 +96,7 @@ function inputToGlobalSpec(input) {
     return {
       type: 'surface',
       default: 'none',
-      unset: 'transparent',
+      unset: 'black',
       ui: { label: input.name, category: 'input' }
     }
   }
@@ -202,7 +202,7 @@ function buildEffectDefinition(effect, Effect) {
     globals[s.samplerName] = {
       type: 'surface',
       default: 'none',
-      unset: 'transparent',
+      unset: 'black',
       ui: { label: s.samplerName, category: 'input' }
     }
   }

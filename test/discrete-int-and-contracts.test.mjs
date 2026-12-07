@@ -91,7 +91,7 @@ test('wgslTranslate maps int, uint, ivec, uvec, and bool uniform types cleanly',
   assert.equal(glslTypeToWgsl('uvec2'), 'vec2u')
   assert.equal(glslTypeToWgsl('uvec3'), 'vec3u')
   assert.equal(glslTypeToWgsl('uvec4'), 'vec4u')
-  assert.equal(glslTypeToWgsl('bool'), 'u32')
+  assert.equal(glslTypeToWgsl('bool'), 'bool')
 
   const glsl = `#version 300 es
 precision highp float;
@@ -113,7 +113,7 @@ void main() { vec2 _st = vec2(gl_FragCoord.x, resolution.y - gl_FragCoord.y) / r
   assert.equal(wgsl.includes('params.hydra_0_steps'), true)
 })
 
-test('registerAllHydraEffects marks surface globals with unset transparent and ui.category input', () => {
+test('registerAllHydraEffects marks surface globals with unset black and ui.category input', () => {
   const registered = new Map()
   const mockEngine = {
     Effect: class { constructor (spec) { Object.assign(this, spec) } },
@@ -125,7 +125,7 @@ test('registerAllHydraEffects marks surface globals with unset transparent and u
   registerAllHydraEffects(mockEngine)
   const blend = registered.get('hydra/blend')
   assert.ok(blend, 'hydra/blend should be registered')
-  assert.equal(blend.globals.tex.unset, 'transparent')
+  assert.equal(blend.globals.tex.unset, 'black')
   assert.equal(blend.globals.tex.ui.category, 'input')
   assert.equal(blend.starter, false)
   assert.equal(blend.shaders.blend.glsl.includes('precision highp int;'), true)
