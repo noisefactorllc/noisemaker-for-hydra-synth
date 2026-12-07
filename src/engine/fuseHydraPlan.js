@@ -99,11 +99,10 @@ function hasLegacyShadersPragma(source, engine) {
     if (!line) continue
     if (!sawSearch) {
       if (/^search\b/.test(line)) { sawSearch = true; continue }
-      if (/^shaders\s+1(?:\.(?:0|[1-9][0-9]*)){0,2}$/.test(line)) return true
       return false
     }
-    if (/^(?:seed|gamut|camera)\b/.test(line)) continue
-    if (/^shaders\s+1(?:\.(?:0|[1-9][0-9]*)){0,2}$/.test(line)) return true
+    if (/^(?:seed|gamut|camera|migration)\b/.test(line)) continue
+    if (/^shaders\s+1(?:\.(?:0|[1-9][0-9]*)){0,2};*$/.test(line)) return true
     return false
   }
   return false
