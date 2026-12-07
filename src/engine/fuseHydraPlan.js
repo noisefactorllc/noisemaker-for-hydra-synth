@@ -60,6 +60,55 @@ function textureArgumentName(effect) {
   return null
 }
 
+export const DISCRETE_INT_LIMIT = 16777216 // 2^24 exact binary32 integer bound
+
+export function coerceHydraIntLiteral(value, input = {}) {
+  const unsigned = input.type === 'uint'
+  const name = input.name || 'int'
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new TypeError(`Hydra integer input '${name}' must be a finite number`)
+  }
+  if (Math.abs(value) >= DISCRETE_INT_LIMIT) {
+    throw new RangeError(`Hydra integer input '${name}' must satisfy |value| < 2^24`)
+  }
+  let rounded = Math.round(value)
+  if (Math.abs(rounded) >= DISCRETE_INT_LIMIT) {
+    throw new RangeError(`Hydra integer input '${name}' rounds outside |value| < 2^24`)
+  }
+  if (input.min !== undefined && rounded < input.min) rounded = input.min
+  if (input.max !== undefined && rounded > input.max) rounded = input.max
+  if (rounded === 0) rounded = 0
+  if (unsigned) {
+    if (rounded < 0) {
+      throw new RangeError(`Hydra unsigned integer input '${name}' must be non-negative`)
+    }
+    return `${rounded >>> 0}u`
+  }
+  return String(rounded)
+}
+
+function hasLegacyShadersPragma(source, engine) {
+  if (typeof engine?.extractShadersPragma === 'function') {
+    return Boolean(engine.extractShadersPragma(source))
+  }
+  if (typeof source !== 'string') return false
+  const lines = source.replace(/\/\*[\s\S]*?\*\//g, '').split(/\r?\n/)
+  let sawSearch = false
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\/\/.*$/, '').trim()
+    if (!line) continue
+    if (!sawSearch) {
+      if (/^search\b/.test(line)) { sawSearch = true; continue }
+      if (/^shaders\s+1(?:\.(?:0|[1-9][0-9]*)){0,2}$/.test(line)) return true
+      return false
+    }
+    if (/^(?:seed|gamut|camera)\b/.test(line)) continue
+    if (/^shaders\s+1(?:\.(?:0|[1-9][0-9]*)){0,2}$/.test(line)) return true
+    return false
+  }
+  return false
+}
+
 function valueLiteral(value, input, temp, bindings, bindingTypes) {
   const type = input.type
   if (value && typeof value === 'object' &&
@@ -79,7 +128,8 @@ function valueLiteral(value, input, temp, bindings, bindingTypes) {
     bindings[uniform] = {
       value,
       min: input.min ?? 0,
-      max: input.max ?? 100
+      max: input.max ?? 100,
+      ...(type === 'int' ? { type: 'int' } : {})
     }
     bindingTypes[uniform] = type
     return uniform
@@ -88,6 +138,10 @@ function valueLiteral(value, input, temp, bindings, bindingTypes) {
     ? value.value
     : value
 
+  if (type === 'int' || type === 'uint') {
+    if (typeof resolved === 'boolean') return type === 'uint' ? (resolved ? '1u' : '0u') : (resolved ? '1' : '0')
+    return coerceHydraIntLiteral(resolved, input)
+  }
   if (typeof resolved === 'number' && Number.isFinite(resolved)) {
     const str = Object.is(resolved, -0) ? '-0.0' : String(resolved)
     const floatLiteral = (!str.includes('.') && !str.includes('e') && !str.includes('E'))
@@ -206,7 +260,9 @@ function reachableHydraSteps(finalTemp, steps) {
     const effect = name && EFFECTS.get(name)
     if (!step || !effect) throw new Error('Plan contains a non-Hydra node')
     reachable.set(temp, { step, effect })
-    if (step.from != null) visit(step.from)
+    // A 2.x inline `src` starter replaces the chain image without consuming its
+    // upstream predecessor, so stop walking `step.from` at `src` nodes.
+    if (step.from != null && effect.type !== 'src') visit(step.from)
     const textureInput = textureArgumentName(effect)
     if (textureInput) {
       const reference = step.args?.[textureInput]
@@ -241,6 +297,7 @@ function buildShader(nodes, finalTemp) {
 
   const glsl = `#version 300 es
 precision highp float;
+precision highp int;
 
 uniform vec2 resolution;
 uniform float time;
@@ -542,7 +599,8 @@ function applyUniformBindings(pipeline, uniformBindings = {}) {
         pass.uniforms[name] = binding.value
         pass.uniformSpecs[name] = {
           min: binding.min,
-          max: binding.max
+          max: binding.max,
+          ...(binding.type ? { type: binding.type } : {})
         }
       }
     }
@@ -559,6 +617,11 @@ export function installHydraCompiler(engine) {
   const compile = prototype.compile
   Object.defineProperty(prototype, INSTALLED, { value: true })
   async function runCompileWithHydraParity(source, options = {}) {
+    // Programs carrying a `shaders 1*` pragma compile inside the engine's
+    // isolated 1.x edition store; never run them through 2.x global compile.
+    if (hasLegacyShadersPragma(source, engine)) {
+      return compile.call(this, source, options)
+    }
     const compiled = engine.compile(source, options)
     const previous = PROMOTED_SURFACES.get(this) || new Map()
     const hydra = buildHydraShaderOverrides(compiled, previous)

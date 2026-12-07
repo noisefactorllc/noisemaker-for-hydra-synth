@@ -39,9 +39,17 @@
 const GLSL_TYPE_TO_WGSL = {
   float: 'f32',
   int: 'i32',
+  uint: 'u32',
+  bool: 'u32',
   vec2: 'vec2f',
   vec3: 'vec3f',
   vec4: 'vec4f',
+  ivec2: 'vec2i',
+  ivec3: 'vec3i',
+  ivec4: 'vec4i',
+  uvec2: 'vec2u',
+  uvec3: 'vec3u',
+  uvec4: 'vec4u',
   mat2: 'mat2x2f',
   mat3: 'mat3x3f',
   mat4: 'mat4x4f'

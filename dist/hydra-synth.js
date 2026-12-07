@@ -1176,9 +1176,17 @@ var HydraEffects = (() => {
   var GLSL_TYPE_TO_WGSL = {
     float: "f32",
     int: "i32",
+    uint: "u32",
+    bool: "u32",
     vec2: "vec2f",
     vec3: "vec3f",
     vec4: "vec4f",
+    ivec2: "vec2i",
+    ivec3: "vec3i",
+    ivec4: "vec4i",
+    uvec2: "vec2u",
+    uvec3: "vec3u",
+    uvec4: "vec4u",
     mat2: "mat2x2f",
     mat3: "mat3x3f",
     mat4: "mat4x4f"
@@ -1749,7 +1757,8 @@ void main() {
       return {
         type: "surface",
         default: "none",
-        ui: { label: input.name }
+        unset: "transparent",
+        ui: { label: input.name, category: "input" }
       };
     }
     return {
@@ -1805,6 +1814,7 @@ void main() {
 }`;
     return `#version 300 es
 precision highp float;
+precision highp int;
 
 uniform vec2 resolution;
 uniform float time;
@@ -1837,7 +1847,8 @@ ${tmpl.body(fnName, callArgs, sampler1, sampler2)}
       globals[s.samplerName] = {
         type: "surface",
         default: "none",
-        ui: { label: s.samplerName }
+        unset: "transparent",
+        ui: { label: s.samplerName, category: "input" }
       };
     }
     const passInputs = {};
@@ -1852,6 +1863,7 @@ ${tmpl.body(fnName, callArgs, sampler1, sampler2)}
       name: name.charAt(0).toUpperCase() + name.slice(1),
       namespace: HYDRA_NAMESPACE,
       func: name,
+      starter: type === "src",
       tags: [type],
       description: `Hydra ${type} effect: ${name}`,
       globals,
@@ -1911,17 +1923,24 @@ ${tmpl.body(fnName, callArgs, sampler1, sampler2)}
     if (callableName !== effect.name) {
       eng.registerEffect(`${HYDRA_NAMESPACE}.${callableName}`, definition);
     }
-    const args = Object.entries(definition.globals || {}).map(([key, spec]) => ({
-      name: key,
-      type: spec.type === "vec4" ? "color" : spec.type,
-      default: spec.default,
-      enum: spec.enum || spec.enumPath,
-      enumPath: spec.enum || spec.enumPath,
-      min: spec.min,
-      max: spec.max,
-      uniform: spec.uniform,
-      choices: spec.choices
-    }));
+    const args = Object.entries(definition.globals || {}).map(([key, spec]) => {
+      const arg = {
+        name: key,
+        type: spec.type === "vec4" ? "color" : spec.type,
+        default: spec.default,
+        enum: spec.enum || spec.enumPath,
+        enumPath: spec.enum || spec.enumPath,
+        min: spec.min,
+        max: spec.max,
+        uniform: spec.uniform,
+        choices: spec.choices
+      };
+      if (spec.inheritsSeed !== void 0) arg.inheritsSeed = spec.inheritsSeed;
+      if (spec.unset !== void 0) arg.unset = spec.unset;
+      if (spec.displayOrder !== void 0) arg.displayOrder = spec.displayOrder;
+      if (spec.ui !== void 0) arg.ui = spec.ui;
+      return arg;
+    });
     const opSpec = { name: callableName, args };
     eng.registerOp(`${HYDRA_NAMESPACE}.${callableName}`, opSpec);
     if (eng.isStarterEffect({
@@ -1986,6 +2005,55 @@ ${tmpl.body(fnName, callArgs, sampler1, sampler2)}
     if (effect.type === "combine" || effect.type === "combineCoord") return "tex";
     return null;
   }
+  var DISCRETE_INT_LIMIT = 16777216;
+  function coerceHydraIntLiteral(value, input = {}) {
+    const unsigned = input.type === "uint";
+    const name = input.name || "int";
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      throw new TypeError(`Hydra integer input '${name}' must be a finite number`);
+    }
+    if (Math.abs(value) >= DISCRETE_INT_LIMIT) {
+      throw new RangeError(`Hydra integer input '${name}' must satisfy |value| < 2^24`);
+    }
+    let rounded = Math.round(value);
+    if (Math.abs(rounded) >= DISCRETE_INT_LIMIT) {
+      throw new RangeError(`Hydra integer input '${name}' rounds outside |value| < 2^24`);
+    }
+    if (input.min !== void 0 && rounded < input.min) rounded = input.min;
+    if (input.max !== void 0 && rounded > input.max) rounded = input.max;
+    if (rounded === 0) rounded = 0;
+    if (unsigned) {
+      if (rounded < 0) {
+        throw new RangeError(`Hydra unsigned integer input '${name}' must be non-negative`);
+      }
+      return `${rounded >>> 0}u`;
+    }
+    return String(rounded);
+  }
+  function hasLegacyShadersPragma(source, engine) {
+    if (typeof engine?.extractShadersPragma === "function") {
+      return Boolean(engine.extractShadersPragma(source));
+    }
+    if (typeof source !== "string") return false;
+    const lines = source.replace(/\/\*[\s\S]*?\*\//g, "").split(/\r?\n/);
+    let sawSearch = false;
+    for (const rawLine of lines) {
+      const line = rawLine.replace(/\/\/.*$/, "").trim();
+      if (!line) continue;
+      if (!sawSearch) {
+        if (/^search\b/.test(line)) {
+          sawSearch = true;
+          continue;
+        }
+        if (/^shaders\s+1(?:\.(?:0|[1-9][0-9]*)){0,2}$/.test(line)) return true;
+        return false;
+      }
+      if (/^(?:seed|gamut|camera)\b/.test(line)) continue;
+      if (/^shaders\s+1(?:\.(?:0|[1-9][0-9]*)){0,2}$/.test(line)) return true;
+      return false;
+    }
+    return false;
+  }
   function valueLiteral(value, input, temp, bindings, bindingTypes) {
     const type = input.type;
     if (value && typeof value === "object" && ["Oscillator", "Midi", "Audio"].includes(value.type || value._ast?.type)) {
@@ -1993,12 +2061,17 @@ ${tmpl.body(fnName, callArgs, sampler1, sampler2)}
       bindings[uniform] = {
         value,
         min: input.min ?? 0,
-        max: input.max ?? 100
+        max: input.max ?? 100,
+        ...type === "int" ? { type: "int" } : {}
       };
       bindingTypes[uniform] = type;
       return uniform;
     }
     const resolved = value && typeof value === "object" && "value" in value ? value.value : value;
+    if (type === "int" || type === "uint") {
+      if (typeof resolved === "boolean") return type === "uint" ? resolved ? "1u" : "0u" : resolved ? "1" : "0";
+      return coerceHydraIntLiteral(resolved, input);
+    }
     if (typeof resolved === "number" && Number.isFinite(resolved)) {
       const str = Object.is(resolved, -0) ? "-0.0" : String(resolved);
       const floatLiteral = !str.includes(".") && !str.includes("e") && !str.includes("E") ? `${str}.0` : str;
@@ -2095,7 +2168,7 @@ ${hydraGlslBody(effect)}
       const effect = name && EFFECTS.get(name);
       if (!step || !effect) throw new Error("Plan contains a non-Hydra node");
       reachable.set(temp, { step, effect });
-      if (step.from != null) visit(step.from);
+      if (step.from != null && effect.type !== "src") visit(step.from);
       const textureInput = textureArgumentName(effect);
       if (textureInput) {
         const reference = step.args?.[textureInput];
@@ -2125,6 +2198,7 @@ ${hydraGlslBody(effect)}
     const bindingDeclarations = Object.entries(bindingTypes).map(([name, type]) => `uniform ${type} ${name};`).join("\n");
     const glsl = `#version 300 es
 precision highp float;
+precision highp int;
 
 uniform vec2 resolution;
 uniform float time;
@@ -2386,7 +2460,8 @@ void main() {
           pass.uniforms[name] = binding.value;
           pass.uniformSpecs[name] = {
             min: binding.min,
-            max: binding.max
+            max: binding.max,
+            ...binding.type ? { type: binding.type } : {}
           };
         }
       }
@@ -2401,6 +2476,9 @@ void main() {
     const compile = prototype.compile;
     Object.defineProperty(prototype, INSTALLED, { value: true });
     async function runCompileWithHydraParity(source, options = {}) {
+      if (hasLegacyShadersPragma(source, engine)) {
+        return compile.call(this, source, options);
+      }
       const compiled = engine.compile(source, options);
       const previous = PROMOTED_SURFACES.get(this) || /* @__PURE__ */ new Map();
       const hydra = buildHydraShaderOverrides(compiled, previous);

@@ -96,7 +96,8 @@ function inputToGlobalSpec(input) {
     return {
       type: 'surface',
       default: 'none',
-      ui: { label: input.name }
+      unset: 'transparent',
+      ui: { label: input.name, category: 'input' }
     }
   }
   return {
@@ -165,6 +166,7 @@ function buildShader(effect) {
 
   return `#version 300 es
 precision highp float;
+precision highp int;
 
 uniform vec2 resolution;
 uniform float time;
@@ -200,7 +202,8 @@ function buildEffectDefinition(effect, Effect) {
     globals[s.samplerName] = {
       type: 'surface',
       default: 'none',
-      ui: { label: s.samplerName }
+      unset: 'transparent',
+      ui: { label: s.samplerName, category: 'input' }
     }
   }
 
@@ -218,6 +221,7 @@ function buildEffectDefinition(effect, Effect) {
     name: name.charAt(0).toUpperCase() + name.slice(1),
     namespace: HYDRA_NAMESPACE,
     func: name,
+    starter: type === 'src',
     tags: [type],
     description: `Hydra ${type} effect: ${name}`,
     globals,
@@ -295,17 +299,24 @@ export function registerHydraEffect(effect, engine) {
   // DSL op + starter-op registration (mirrors canvas.js's
   // registerEffectWithRuntime, which we don't call here because we already
   // have the instance and don't need its runtime-side fetch behavior).
-  const args = Object.entries(definition.globals || {}).map(([key, spec]) => ({
-    name: key,
-    type: spec.type === 'vec4' ? 'color' : spec.type,
-    default: spec.default,
-    enum: spec.enum || spec.enumPath,
-    enumPath: spec.enum || spec.enumPath,
-    min: spec.min,
-    max: spec.max,
-    uniform: spec.uniform,
-    choices: spec.choices
-  }))
+  const args = Object.entries(definition.globals || {}).map(([key, spec]) => {
+    const arg = {
+      name: key,
+      type: spec.type === 'vec4' ? 'color' : spec.type,
+      default: spec.default,
+      enum: spec.enum || spec.enumPath,
+      enumPath: spec.enum || spec.enumPath,
+      min: spec.min,
+      max: spec.max,
+      uniform: spec.uniform,
+      choices: spec.choices
+    }
+    if (spec.inheritsSeed !== undefined) arg.inheritsSeed = spec.inheritsSeed
+    if (spec.unset !== undefined) arg.unset = spec.unset
+    if (spec.displayOrder !== undefined) arg.displayOrder = spec.displayOrder
+    if (spec.ui !== undefined) arg.ui = spec.ui
+    return arg
+  })
   const opSpec = { name: callableName, args }
   eng.registerOp(`${HYDRA_NAMESPACE}.${callableName}`, opSpec)
 
