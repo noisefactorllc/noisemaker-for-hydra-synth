@@ -2189,6 +2189,29 @@ void main() {
 `;
   return { glsl, uniformBindings, bindingTypes };
 }
+function reconcileElementOutputFormats(pipeline) {
+  const textures = pipeline?.graph?.textures;
+  const passes = pipeline?.graph?.passes;
+  const backend = pipeline?.backend;
+  if (!(textures instanceof Map) || !Array.isArray(passes) || !backend?.textures) return;
+  for (const pass of passes) {
+    if (!pass?.stateId || !pass.nodeId) continue;
+    const elementSpec = textures.get(`${pass.stateId}_out`);
+    const format = elementSpec?.format;
+    if (!format) continue;
+    for (const texId of Object.values(pass.outputs || {})) {
+      if (texId !== `${pass.nodeId}_out`) continue;
+      const existing = backend.textures.get(texId);
+      textures.set(texId, { ...elementSpec });
+      if (!existing || existing.format === format) continue;
+      pipeline.recreateTexturePreserving(texId, {
+        ...elementSpec,
+        width: existing.width,
+        height: existing.height
+      });
+    }
+  }
+}
 function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
   const shaderOverrides = {};
   const outputSurfaces = [];
@@ -2563,6 +2586,7 @@ function installHydraCompiler(engine) {
       destroyBackups(existingPipeline?.backend, backups);
       return pipeline;
     }
+    reconcileElementOutputFormats(pipeline);
     if (existingPipeline && existingPipeline !== pipeline) {
       destroyBackups(existingPipeline?.backend, backups);
       backups.length = 0;

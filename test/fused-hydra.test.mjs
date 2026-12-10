@@ -4,7 +4,8 @@ import test from 'node:test'
 import {
   EFFECTS,
   buildHydraShaderOverrides,
-  installHydraCompiler
+  installHydraCompiler,
+  reconcileElementOutputFormats
 } from '../src/engine/fuseHydraPlan.js'
 
 function compiledPlan(chain, write = 'o0') {
@@ -57,6 +58,80 @@ test('element IDs preserve fused shader bytes and positional surface ownership',
   assert.ok(expected.shaderOverrides[1].invert.glsl)
   assert.deepEqual(expected.outputSurfaces, ['o0'])
   assert.deepEqual(buildHydraShaderOverrides(tagged), expected)
+})
+
+test('element-keyed output specs are mirrored onto the pass output texture', () => {
+  const rgba32f = {
+    width: 'screen',
+    height: 'screen',
+    format: 'rgba32f',
+    usage: ['render', 'sample', 'copySrc', 'copyDst']
+  }
+  const recreated = []
+  const pipeline = {
+    graph: {
+      textures: new Map([
+        ['id_base@hydra.gradient_out', rgba32f],
+        ['node_0_out', { ...rgba32f, format: 'rgba16f' }],
+        ['node_1_out', { ...rgba32f, format: 'rgba16f' }]
+      ]),
+      passes: [
+        { nodeId: 'node_0', stateId: 'id_base@hydra.gradient', outputs: { fragColor: 'node_0_out' } },
+        { nodeId: 'node_1', stateId: '', outputs: { fragColor: 'node_1_out' } }
+      ]
+    },
+    backend: {
+      textures: new Map([
+        ['node_0_out', { format: 'rgba16f', width: 96, height: 48 }],
+        ['node_1_out', { format: 'rgba16f', width: 96, height: 48 }]
+      ])
+    },
+    recreateTexturePreserving(texId, spec) {
+      recreated.push({ texId, spec })
+    }
+  }
+
+  reconcileElementOutputFormats(pipeline)
+
+  assert.equal(pipeline.graph.textures.get('node_0_out').format, 'rgba32f')
+  assert.deepEqual(recreated, [{
+    texId: 'node_0_out',
+    spec: { ...rgba32f, width: 96, height: 48 }
+  }])
+  // An element without an `_id:` already writes its declared spec texture.
+  assert.equal(pipeline.graph.textures.get('node_1_out').format, 'rgba16f')
+})
+
+test('element output reconciliation is a no-op when formats already match', () => {
+  const rgba32f = {
+    width: 'screen',
+    height: 'screen',
+    format: 'rgba32f',
+    usage: ['render', 'sample', 'copySrc', 'copyDst']
+  }
+  const pipeline = {
+    graph: {
+      textures: new Map([
+        ['id_base@hydra.gradient_out', rgba32f],
+        ['node_0_out', { ...rgba32f }]
+      ]),
+      passes: [
+        { nodeId: 'node_0', stateId: 'id_base@hydra.gradient', outputs: { fragColor: 'node_0_out' } }
+      ]
+    },
+    backend: {
+      textures: new Map([
+        ['node_0_out', { format: 'rgba32f', width: 96, height: 48 }]
+      ])
+    },
+    recreateTexturePreserving() {
+      throw new Error('recreateTexturePreserving must not run for a matching format')
+    }
+  }
+
+  reconcileElementOutputFormats(pipeline)
+
+  assert.deepEqual(pipeline.graph.textures.get('node_0_out'), rgba32f)
 })
 
 test('fuses effects targeting upper output surface boundary o7', () => {

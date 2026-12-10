@@ -319,6 +319,43 @@ void main() {
   return { glsl, uniformBindings, bindingTypes }
 }
 
+/*
+ * The engine scopes an element's declared node-local texture specs to its
+ * `id_<id>@<op>` state key, while a render pass's main 2D output keeps the
+ * position-keyed `node_<temp>_out` name. Without an `_id:` the two names
+ * coincide, so a declared output spec (the port's rgba32f Hydra staging)
+ * reaches the texture the pass actually writes. With an `_id:` the spec
+ * lands on the element-keyed texture, the pass output falls back to the
+ * engine-default rgba16f, and the extra fp16 quantization shifts bytes that
+ * sit on an 8-bit rounding boundary away from the legacy Hydra comparison.
+ * Mirror the element-keyed spec back onto the pass output texture and
+ * recreate the backend texture, so a Hydra element stages its declared
+ * output precision whether or not it carries an `_id:`.
+ */
+export function reconcileElementOutputFormats(pipeline) {
+  const textures = pipeline?.graph?.textures
+  const passes = pipeline?.graph?.passes
+  const backend = pipeline?.backend
+  if (!(textures instanceof Map) || !Array.isArray(passes) || !backend?.textures) return
+  for (const pass of passes) {
+    if (!pass?.stateId || !pass.nodeId) continue
+    const elementSpec = textures.get(`${pass.stateId}_out`)
+    const format = elementSpec?.format
+    if (!format) continue
+    for (const texId of Object.values(pass.outputs || {})) {
+      if (texId !== `${pass.nodeId}_out`) continue
+      const existing = backend.textures.get(texId)
+      textures.set(texId, { ...elementSpec })
+      if (!existing || existing.format === format) continue
+      pipeline.recreateTexturePreserving(texId, {
+        ...elementSpec,
+        width: existing.width,
+        height: existing.height
+      })
+    }
+  }
+}
+
 export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
   const shaderOverrides = {}
   const outputSurfaces = []
@@ -745,6 +782,8 @@ export function installHydraCompiler(engine) {
       destroyBackups(existingPipeline?.backend, backups)
       return pipeline
     }
+
+    reconcileElementOutputFormats(pipeline)
 
     if (existingPipeline && existingPipeline !== pipeline) {
       destroyBackups(existingPipeline?.backend, backups)
