@@ -40,17 +40,13 @@ test('fuseHydraPlan coerces int literals via Math.round, canonicalizes -0 to 0, 
 test('fuseHydraPlan validates a resolved frame value after clamping, and recognizes int frame functions', async () => {
   const { coerceHydraIntLiteral, isRuntimeIntegerFunction } = await import('../src/engine/fuseHydraPlan.js')
 
-  // A resolved frame value is checked after clamping: only the clamped result
-  // is uploaded, so a value that clamps inside the declared bounds is admitted.
   assert.equal(coerceHydraIntLiteral(2e7, { type: 'int', name: 'k', min: 0, max: 100 }, true), '100')
   assert.equal(coerceHydraIntLiteral(-2e7, { type: 'int', name: 'k', min: -1, max: 10 }, true), '-1')
   assert.equal(coerceHydraIntLiteral(2.5, { type: 'int', name: 'k', min: 0, max: 2 }, true), '2')
-  // The same value is rejected as an authored literal before clamping runs.
   assert.throws(
     () => coerceHydraIntLiteral(2e7, { type: 'int', name: 'k', min: 0, max: 100 }),
     /2\^24/,
   )
-  // An unclamped result beyond the transport bound is still rejected.
   assert.throws(
     () => coerceHydraIntLiteral(16777215.5, { type: 'int', name: 'k' }, true),
     /2\^24/,
@@ -61,6 +57,44 @@ test('fuseHydraPlan validates a resolved frame value after clamping, and recogni
   assert.equal(isRuntimeIntegerFunction(frameFunction, { type: 'float' }), false)
   assert.equal(isRuntimeIntegerFunction(3, { type: 'int' }), false)
   assert.equal(isRuntimeIntegerFunction({ fn: 1 }, { type: 'int' }), false)
+})
+
+test('fuseHydraPlan binds a type:int frame function as a dynamic integer uniform', async () => {
+  const { EFFECTS, buildHydraShaderOverrides } = await import('../src/engine/fuseHydraPlan.js')
+  const base = EFFECTS.get('solid')
+  const probe = {
+    ...base,
+    name: 'w25IntFrameProbe',
+    inputs: [...base.inputs, { name: 'k', type: 'int', min: 0, max: 100 }]
+  }
+  EFFECTS.set(probe.name, probe)
+  try {
+    const fn = () => 7
+    const compiled = {
+      plans: [{
+        write: { name: 'o0' },
+        chain: [
+          { temp: 0, op: 'hydra.w25IntFrameProbe', args: { color: [1, 0, 0, 1], k: { fn, min: 0, max: 100 } } },
+          { temp: 1, op: '_write', builtin: true, from: 0, args: { tex: { kind: 'output', name: 'o0' } } }
+        ]
+      }]
+    }
+    const hydrated = buildHydraShaderOverrides(compiled)
+    const override = hydrated.shaderOverrides[0]?.w25IntFrameProbe
+    assert.ok(override, 'the fused override should exist for the probe effect')
+    const binding = hydrated.uniformBindings[0]?.hydra_0_k
+    assert.ok(binding, 'the int frame function should become a dynamic uniform binding')
+    assert.equal(binding.value.fn, fn)
+    assert.equal(binding.value.min, 0)
+    assert.equal(binding.value.max, 100)
+    assert.equal(binding.min, 0)
+    assert.equal(binding.max, 100)
+    assert.equal(binding.type, 'int')
+    assert.match(override.glsl, /uniform int hydra_0_k;/)
+    assert.match(override.wgsl, /hydra_0_k:\s*i32/)
+  } finally {
+    EFFECTS.delete(probe.name)
+  }
 })
 
 test('fuseHydraPlan emits precision highp int and fuses 2.x inline Hydra src starters without failing on upstream native nodes', () => {

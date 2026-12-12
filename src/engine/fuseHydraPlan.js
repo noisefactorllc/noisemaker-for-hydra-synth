@@ -62,10 +62,6 @@ function textureArgumentName(effect) {
 
 export const DISCRETE_INT_LIMIT = 16777216 // 2^24 exact binary32 integer bound
 
-// 2.x admits a `type: "int"` parameter bound to a frame function: the engine
-// evaluates it every frame and validates the resolved value, so the port must
-// bind it as a dynamic uniform instead of folding it into a literal. Fused
-// plans are 2.x only; `shaders 1` programs bypass fusion (hasLegacyShadersPragma).
 export function isRuntimeIntegerFunction(value, spec) {
   return spec?.type === 'int' && typeof value?.fn === 'function'
 }
@@ -77,8 +73,6 @@ export function coerceHydraIntLiteral(value, input = {}, validateClampedResult =
     throw new TypeError(`Hydra integer input '${name}' must be a finite number`)
   }
   let rounded = Math.round(value)
-  // Authored values are checked before clamping; a resolved frame value is
-  // checked after it, because only the clamped result is uploaded.
   if (!validateClampedResult &&
       (Math.abs(value) >= DISCRETE_INT_LIMIT || Math.abs(rounded) >= DISCRETE_INT_LIMIT)) {
     throw new RangeError(`Hydra integer input '${name}' must satisfy |value| < 2^24`)
