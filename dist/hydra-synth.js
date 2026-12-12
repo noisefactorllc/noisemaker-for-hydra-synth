@@ -2006,21 +2006,24 @@ ${tmpl.body(fnName, callArgs, sampler1, sampler2)}
     return null;
   }
   var DISCRETE_INT_LIMIT = 16777216;
-  function coerceHydraIntLiteral(value, input = {}) {
+  function isRuntimeIntegerFunction(value, spec) {
+    return spec?.type === "int" && typeof value?.fn === "function";
+  }
+  function coerceHydraIntLiteral(value, input = {}, validateClampedResult = false) {
     const unsigned = input.type === "uint";
     const name = input.name || "int";
     if (typeof value !== "number" || !Number.isFinite(value)) {
       throw new TypeError(`Hydra integer input '${name}' must be a finite number`);
     }
-    if (Math.abs(value) >= DISCRETE_INT_LIMIT) {
-      throw new RangeError(`Hydra integer input '${name}' must satisfy |value| < 2^24`);
-    }
     let rounded = Math.round(value);
-    if (Math.abs(rounded) >= DISCRETE_INT_LIMIT) {
-      throw new RangeError(`Hydra integer input '${name}' rounds outside |value| < 2^24`);
+    if (!validateClampedResult && (Math.abs(value) >= DISCRETE_INT_LIMIT || Math.abs(rounded) >= DISCRETE_INT_LIMIT)) {
+      throw new RangeError(`Hydra integer input '${name}' must satisfy |value| < 2^24`);
     }
     if (input.min !== void 0 && rounded < input.min) rounded = input.min;
     if (input.max !== void 0 && rounded > input.max) rounded = input.max;
+    if (Math.abs(rounded) >= DISCRETE_INT_LIMIT) {
+      throw new RangeError(`Hydra integer input '${name}' rounds outside |value| < 2^24`);
+    }
     if (rounded === 0) rounded = 0;
     if (unsigned) {
       if (rounded < 0) {
@@ -2055,7 +2058,7 @@ ${tmpl.body(fnName, callArgs, sampler1, sampler2)}
   }
   function valueLiteral(value, input, temp, bindings, bindingTypes) {
     const type = input.type;
-    if (value && typeof value === "object" && ["Oscillator", "Midi", "Audio"].includes(value.type || value._ast?.type)) {
+    if (value && typeof value === "object" && (["Oscillator", "Midi", "Audio"].includes(value.type || value._ast?.type) || isRuntimeIntegerFunction(value, input))) {
       const uniform = `hydra_${temp}_${input.name}`;
       bindings[uniform] = {
         value,

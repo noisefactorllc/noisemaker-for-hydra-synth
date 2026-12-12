@@ -37,6 +37,32 @@ test('fuseHydraPlan coerces int literals via Math.round, canonicalizes -0 to 0, 
   )
 })
 
+test('fuseHydraPlan validates a resolved frame value after clamping, and recognizes int frame functions', async () => {
+  const { coerceHydraIntLiteral, isRuntimeIntegerFunction } = await import('../src/engine/fuseHydraPlan.js')
+
+  // A resolved frame value is checked after clamping: only the clamped result
+  // is uploaded, so a value that clamps inside the declared bounds is admitted.
+  assert.equal(coerceHydraIntLiteral(2e7, { type: 'int', name: 'k', min: 0, max: 100 }, true), '100')
+  assert.equal(coerceHydraIntLiteral(-2e7, { type: 'int', name: 'k', min: -1, max: 10 }, true), '-1')
+  assert.equal(coerceHydraIntLiteral(2.5, { type: 'int', name: 'k', min: 0, max: 2 }, true), '2')
+  // The same value is rejected as an authored literal before clamping runs.
+  assert.throws(
+    () => coerceHydraIntLiteral(2e7, { type: 'int', name: 'k', min: 0, max: 100 }),
+    /2\^24/,
+  )
+  // An unclamped result beyond the transport bound is still rejected.
+  assert.throws(
+    () => coerceHydraIntLiteral(16777215.5, { type: 'int', name: 'k' }, true),
+    /2\^24/,
+  )
+
+  const frameFunction = { fn: () => 1, min: 0, max: 100 }
+  assert.equal(isRuntimeIntegerFunction(frameFunction, { type: 'int' }), true)
+  assert.equal(isRuntimeIntegerFunction(frameFunction, { type: 'float' }), false)
+  assert.equal(isRuntimeIntegerFunction(3, { type: 'int' }), false)
+  assert.equal(isRuntimeIntegerFunction({ fn: 1 }, { type: 'int' }), false)
+})
+
 test('fuseHydraPlan emits precision highp int and fuses 2.x inline Hydra src starters without failing on upstream native nodes', () => {
   const compiled = {
     plans: [{

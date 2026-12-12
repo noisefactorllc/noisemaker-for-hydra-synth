@@ -62,21 +62,32 @@ function textureArgumentName(effect) {
 
 export const DISCRETE_INT_LIMIT = 16777216 // 2^24 exact binary32 integer bound
 
-export function coerceHydraIntLiteral(value, input = {}) {
+// 2.x admits a `type: "int"` parameter bound to a frame function: the engine
+// evaluates it every frame and validates the resolved value, so the port must
+// bind it as a dynamic uniform instead of folding it into a literal. Fused
+// plans are 2.x only; `shaders 1` programs bypass fusion (hasLegacyShadersPragma).
+export function isRuntimeIntegerFunction(value, spec) {
+  return spec?.type === 'int' && typeof value?.fn === 'function'
+}
+
+export function coerceHydraIntLiteral(value, input = {}, validateClampedResult = false) {
   const unsigned = input.type === 'uint'
   const name = input.name || 'int'
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     throw new TypeError(`Hydra integer input '${name}' must be a finite number`)
   }
-  if (Math.abs(value) >= DISCRETE_INT_LIMIT) {
-    throw new RangeError(`Hydra integer input '${name}' must satisfy |value| < 2^24`)
-  }
   let rounded = Math.round(value)
-  if (Math.abs(rounded) >= DISCRETE_INT_LIMIT) {
-    throw new RangeError(`Hydra integer input '${name}' rounds outside |value| < 2^24`)
+  // Authored values are checked before clamping; a resolved frame value is
+  // checked after it, because only the clamped result is uploaded.
+  if (!validateClampedResult &&
+      (Math.abs(value) >= DISCRETE_INT_LIMIT || Math.abs(rounded) >= DISCRETE_INT_LIMIT)) {
+    throw new RangeError(`Hydra integer input '${name}' must satisfy |value| < 2^24`)
   }
   if (input.min !== undefined && rounded < input.min) rounded = input.min
   if (input.max !== undefined && rounded > input.max) rounded = input.max
+  if (Math.abs(rounded) >= DISCRETE_INT_LIMIT) {
+    throw new RangeError(`Hydra integer input '${name}' rounds outside |value| < 2^24`)
+  }
   if (rounded === 0) rounded = 0
   if (unsigned) {
     if (rounded < 0) {
@@ -111,7 +122,8 @@ function hasLegacyShadersPragma(source, engine) {
 function valueLiteral(value, input, temp, bindings, bindingTypes) {
   const type = input.type
   if (value && typeof value === 'object' &&
-      ['Oscillator', 'Midi', 'Audio'].includes(value.type || value._ast?.type)) {
+      (['Oscillator', 'Midi', 'Audio'].includes(value.type || value._ast?.type) ||
+       isRuntimeIntegerFunction(value, input))) {
     // Dynamic uniform names must stay packable by the engine's WGSL byte
     // layout parser (parseWgslStructByteLayout): it treats Params members
     // whose name starts with `_` or `pad` (case-insensitive) as struct
