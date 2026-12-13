@@ -1,4 +1,4 @@
-export const DEFAULT_CDN = 'https://shaders.noisedeck.app/1'
+export const DEFAULT_CDN = 'https://shaders.noisedeck.app/2.0.0-pre.23'
 
 let _engineModule = null
 let _engineCDN = null

@@ -37,7 +37,7 @@ renderer.start()
 
 ## Supported hosts and ownership
 
-Supported hosts are browsers with a WebGL2 implementation and network access to the engine CDN (`https://shaders.noisedeck.app/1`); the engine loads at runtime, so offline use is not supported. WebGPU is not supported; do not set `preferWebGPU: true`.
+Supported hosts are browsers with a WebGL2 implementation and network access to the engine CDN (`https://shaders.noisedeck.app/2.0.0-pre.23`); the engine loads at runtime, so offline use is not supported. WebGPU is not supported; do not set `preferWebGPU: true`.
 
 Measured hosts, all at source 2569050 in [run 37728117034](https://github.com/noisefactorllc/noisemaker-for-hydra-synth/actions/runs/37728117034) on GitHub-hosted runners:
 
@@ -70,7 +70,7 @@ The historical `hydra-synth.js` artifact name is retained for the editor's inter
 
 ## Requirements and dependency contract
 
-- **Runtime dependency:** the package has no production npm dependencies. Its one runtime dependency is the Noisemaker engine bundle, which `loadHydraEffects()` loads from the engine CDN `https://shaders.noisedeck.app/1` at runtime. The `/1` base path is rolling: served engine bytes move with upstream releases, so offline use is not supported and a host that needs an immutable engine can pin a copy by passing `{ cdn: <basePath> }` (or a preloaded engine via `{ engine }`).
+- **Runtime dependency:** the package has no production npm dependencies. Its one runtime dependency is the Noisemaker engine bundle, which `loadHydraEffects()` loads from the engine CDN `https://shaders.noisedeck.app/2.0.0-pre.23` at runtime. Offline use is not supported, and a host can override the engine location by passing `{ cdn: <basePath> }` (or a preloaded engine via `{ engine }`).
 - **Browser runtime:** any browser with a WebGL2 implementation and network access to the engine CDN, per [Supported hosts](#supported-hosts-and-ownership). WebGPU is not supported.
 - **Development tooling:** `npm run build` and `npm test` need Node 22 or newer, the Node.js lines supported today (22, 24 and 26); `esbuild` itself accepts Node 18 and later. CI runs on Node 24, and the suites pass on 22 and 26. The browser runtime has no Node requirement.
 - **License:** AGPL-3.0-only, matching the verbatim AGPLv3 `LICENSE` text.

@@ -1116,7 +1116,7 @@ var HydraEffects = (() => {
   };
 
   // src/engine/index.js
-  var DEFAULT_CDN = "https://shaders.noisedeck.app/1";
+  var DEFAULT_CDN = "https://shaders.noisedeck.app/2.0.0-pre.23";
   var _engineModule = null;
   var _engineCDN = null;
   var _enginePromise = null;
