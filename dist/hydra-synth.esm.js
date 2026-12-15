@@ -1956,9 +1956,19 @@ function textureArgumentName(effect) {
   if (effect.type === "combine" || effect.type === "combineCoord") return "tex";
   return null;
 }
-function valueLiteral(value, input, temp, bindings, bindingTypes) {
+function unsupportedInput(input, effectName2, value) {
+  const error = new Error(
+    `Hydra input '${input.name}' of effect '${effectName2}' expects a number, a boolean or an array of numbers; got ${JSON.stringify(value)}`
+  );
+  error.hydraInputError = true;
+  return error;
+}
+function isDynamicInput(value) {
+  return Boolean(value && typeof value === "object" && ["Oscillator", "Midi", "Audio"].includes(value.type || value._ast?.type));
+}
+function valueLiteral(value, input, temp, bindings, bindingTypes, effectName2) {
   const type = input.type;
-  if (value && typeof value === "object" && ["Oscillator", "Midi", "Audio"].includes(value.type || value._ast?.type)) {
+  if (isDynamicInput(value)) {
     const uniform = `hydra_${temp}_${input.name}`;
     bindings[uniform] = {
       value,
@@ -1988,16 +1998,42 @@ function valueLiteral(value, input, temp, bindings, bindingTypes) {
     return resolved ? "true" : "false";
   }
   if (Array.isArray(resolved)) {
-    if (!/^vec[234]$/.test(type)) throw new Error(`Unsupported Hydra input type '${type}'`);
+    const width = /^vec([234])$/.exec(type);
+    if (!width) throw unsupportedInput(input, effectName2, resolved);
+    if (resolved.length !== Number(width[1])) {
+      const error = new Error(
+        `Hydra input '${input.name}' of effect '${effectName2}' expects ${width[1]} components; got ${resolved.length}`
+      );
+      error.hydraInputError = true;
+      throw error;
+    }
+    resolved.forEach((item, index) => {
+      if (isDynamicInput(item)) return;
+      if (typeof item !== "number" || !Number.isFinite(item)) {
+        const error = new Error(
+          `Hydra input '${input.name}' of effect '${effectName2}' expects a finite number at component ${index}; got ${JSON.stringify(item)}`
+        );
+        error.hydraInputError = true;
+        throw error;
+      }
+    });
     return `${type}(${resolved.map((item, index) => valueLiteral(
       item,
       { type: "float", name: `${input.name}_${index}`, min: input.min, max: input.max },
       temp,
       bindings,
-      bindingTypes
+      bindingTypes,
+      effectName2
     )).join(", ")})`;
   }
-  throw new Error(`Unsupported dynamic Hydra input '${String(resolved)}'`);
+  if (typeof resolved === "number") {
+    const error = new Error(
+      `Hydra input '${input.name}' of effect '${effectName2}' expects a finite number; got ${String(resolved)}`
+    );
+    error.hydraInputError = true;
+    throw error;
+  }
+  throw unsupportedInput(input, effectName2, resolved);
 }
 function wrapperName2(name) {
   return `_hydra_${name}`;
@@ -2018,7 +2054,8 @@ function buildNode(step, effect, steps, bindings, bindingTypes) {
     input,
     step.temp,
     bindings,
-    bindingTypes
+    bindingTypes,
+    effect.name
   ));
   const suffix = values.length > 0 ? `, ${values.join(", ")}` : "";
   const upstream = step.from == null ? null : `_hydra_node_${step.from}`;
@@ -2194,7 +2231,8 @@ function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
       if (Object.keys(fused.uniformBindings).length > 0) {
         uniformBindings[finalTemp] = fused.uniformBindings;
       }
-    } catch (_) {
+    } catch (error) {
+      if (error?.hydraInputError) throw error;
     }
   }
   const result = {

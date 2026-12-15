@@ -2161,6 +2161,73 @@ test('formats scalar and boolean literals into vector constructors in fused shad
   }
 })
 
+test('rejects a vector input whose array length does not match its components', () => {
+  const override = scale => buildHydraShaderOverrides(compiledPlan([
+    { op: 'hydra.gradient', args: { speed: 0 }, from: null, temp: 0 },
+    { op: 'hydra.sum', args: { scale }, from: 0, temp: 1 }
+  ]))
+  // A vec4 input that is inlined as a constructor must carry exactly four
+  // scalars. A three-component array compiles to `vec4(a, b, c)`, which the
+  // shader compiler rejects at render time with a message that names neither
+  // the effect nor the input.
+  assert.throws(() => override([1, 2, 3]),
+    /Hydra input 'scale' of effect 'sum' expects 4 components; got 3/)
+  assert.throws(() => override([1, 2, 3, 4, 5]),
+    /Hydra input 'scale' of effect 'sum' expects 4 components; got 5/)
+  // A component that is not a finite number must be reported, not inlined as
+  // an unrelated identifier (the fused program then falls back to a per-effect
+  // uniform the engine cannot pack and the sketch renders wrong pixels).
+  assert.throws(() => override([[1, 2], [3, 4], [5, 6], [7, 8]]),
+    /Hydra input 'scale' of effect 'sum' expects a finite number at component 0; got \[1,2\]/)
+  assert.throws(() => override([0.5, Infinity, 0.5, 0.5]),
+    /Hydra input 'scale' of effect 'sum' expects a finite number at component 1; got null/)
+  // A non-finite scalar cannot become a shader literal either.
+  assert.throws(() => buildHydraShaderOverrides(compiledPlan([
+    { op: 'hydra.gradient', args: { speed: Number.POSITIVE_INFINITY }, from: null, temp: 0 }
+  ])), /Hydra input 'speed' of effect 'gradient' expects a finite number; got Infinity/)
+  // A single scalar splats across the components.
+  assert.match(override(0.5).shaderOverrides[1].sum.glsl,
+    /return _hydra_sum\(_hydra_node_0\(_st\), vec4\(0\.5\)\);/)
+  // A four-component array fills the constructor component by component.
+  assert.match(override([0.25, 0.25, 0.25, 0.25]).shaderOverrides[1].sum.glsl,
+    /return _hydra_sum\(_hydra_node_0\(_st\), vec4\(0\.25, 0\.25, 0\.25, 0\.25\)\);/)
+})
+
+test('compileWithHydraParity rejects a compile whose fused program would carry a malformed input', async () => {
+  class CanvasRenderer {
+    async compile() {
+      return {}
+    }
+  }
+
+  const plan = compiledPlan([
+    { op: 'hydra.gradient', args: { speed: 0 }, from: null, temp: 0 },
+    { op: 'hydra.sum', args: { scale: [1, 2, 3] }, from: 0, temp: 1 }
+  ])
+
+  const engine = {
+    CanvasRenderer,
+    compile() {
+      return plan
+    }
+  }
+
+  installHydraCompiler(engine)
+  const renderer = new engine.CanvasRenderer()
+
+  // A malformed value reaches the caller as a compile error naming the
+  // effect and the argument. If the plan-level error were swallowed, the
+  // compile would succeed and render the per-effect program with a uniform
+  // the engine cannot pack.
+  await assert.rejects(
+    async () => renderer.compile('search hydra\ngradient(speed: 0).sum(scale: [1, 2, 3]).write(o0)'),
+    (error) => {
+      assert.match(error.message, /Hydra input 'scale' of effect 'sum' expects 4 components; got 3/)
+      return true
+    }
+  )
+})
+
 test('compileWithHydraParity cleans up all created backup textures if copyTexture throws on a second preserved surface', async () => {
   const textures = new Map()
   const destroyed = []

@@ -60,10 +60,29 @@ function textureArgumentName(effect) {
   return null
 }
 
-function valueLiteral(value, input, temp, bindings, bindingTypes) {
+// A value the port cannot literalize into the generated program. Tagged so
+// the fused-override builder reports it instead of falling back to the
+// per-effect path with a uniform the engine cannot pack (which renders wrong
+// pixels without any error).
+function unsupportedInput(input, effectName, value) {
+  const error = new Error(
+    `Hydra input '${input.name}' of effect '${effectName}' expects a number, a boolean or an array of numbers; got ${JSON.stringify(value)}`
+  )
+  error.hydraInputError = true
+  return error
+}
+
+// Animated parameter sources bind to a per-chain uniform instead of a
+// literal, so they are valid wherever a number is valid, including as one
+// component of a vector input.
+function isDynamicInput(value) {
+  return Boolean(value && typeof value === 'object' &&
+    ['Oscillator', 'Midi', 'Audio'].includes(value.type || value._ast?.type))
+}
+
+function valueLiteral(value, input, temp, bindings, bindingTypes, effectName) {
   const type = input.type
-  if (value && typeof value === 'object' &&
-      ['Oscillator', 'Midi', 'Audio'].includes(value.type || value._ast?.type)) {
+  if (isDynamicInput(value)) {
     // Dynamic uniform names must stay packable by the engine's WGSL byte
     // layout parser (parseWgslStructByteLayout): it treats Params members
     // whose name starts with `_` or `pad` (case-insensitive) as struct
@@ -109,16 +128,51 @@ function valueLiteral(value, input, temp, bindings, bindingTypes) {
     return resolved ? 'true' : 'false'
   }
   if (Array.isArray(resolved)) {
-    if (!/^vec[234]$/.test(type)) throw new Error(`Unsupported Hydra input type '${type}'`)
+    const width = /^vec([234])$/.exec(type)
+    if (!width) throw unsupportedInput(input, effectName, resolved)
+    // A vecN input is inlined as a constructor, so its array must carry
+    // exactly N scalars: a short array builds `vec4(a, b, c)`, which the
+    // shader compiler rejects at render time with a message that names
+    // neither the effect nor the input argument.
+    if (resolved.length !== Number(width[1])) {
+      const error = new Error(
+        `Hydra input '${input.name}' of effect '${effectName}' expects ${width[1]} components; got ${resolved.length}`
+      )
+      error.hydraInputError = true
+      throw error
+    }
+    // Every component must be a finite number or an animated parameter: a
+    // nested array or a string would be inlined as an unrelated identifier,
+    // and the fused program would silently fall back to the per-effect path
+    // with a uniform the engine cannot pack.
+    resolved.forEach((item, index) => {
+      if (isDynamicInput(item)) return
+      if (typeof item !== 'number' || !Number.isFinite(item)) {
+        const error = new Error(
+          `Hydra input '${input.name}' of effect '${effectName}' expects a finite number at component ${index}; got ${JSON.stringify(item)}`
+        )
+        error.hydraInputError = true
+        throw error
+      }
+    })
     return `${type}(${resolved.map((item, index) => valueLiteral(
       item,
       { type: 'float', name: `${input.name}_${index}`, min: input.min, max: input.max },
       temp,
       bindings,
-      bindingTypes
+      bindingTypes,
+      effectName
     )).join(', ')})`
   }
-  throw new Error(`Unsupported dynamic Hydra input '${String(resolved)}'`)
+  if (typeof resolved === 'number') {
+    // A non-finite number cannot become a shader literal.
+    const error = new Error(
+      `Hydra input '${input.name}' of effect '${effectName}' expects a finite number; got ${String(resolved)}`
+    )
+    error.hydraInputError = true
+    throw error
+  }
+  throw unsupportedInput(input, effectName, resolved)
 }
 
 function wrapperName(name) {
@@ -151,7 +205,8 @@ function buildNode(step, effect, steps, bindings, bindingTypes) {
       input,
       step.temp,
       bindings,
-      bindingTypes
+      bindingTypes,
+      effect.name
     ))
   const suffix = values.length > 0 ? `, ${values.join(', ')}` : ''
   const upstream = step.from == null ? null : `_hydra_node_${step.from}`
@@ -368,7 +423,14 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
       if (Object.keys(fused.uniformBindings).length > 0) {
         uniformBindings[finalTemp] = fused.uniformBindings
       }
-    } catch (_) {}
+    } catch (error) {
+      // A malformed input value is the caller's error, not a plan shape the
+      // fusion can decline: rethrow it so compile() reports the effect and
+      // argument instead of an opaque shader-compiler failure at render time.
+      // Plan shapes that cannot be fused (non-Hydra steps, external textures)
+      // still fall back to the registered per-effect programs.
+      if (error?.hydraInputError) throw error
+    }
   }
 
   const result = {
