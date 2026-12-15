@@ -2188,6 +2188,10 @@ test('rejects a vector input whose array length does not match its components', 
   // A single scalar splats across the components.
   assert.match(override(0.5).shaderOverrides[1].sum.glsl,
     /return _hydra_sum\(_hydra_node_0\(_st\), vec4\(0\.5\)\);/)
+  assert.match(override([{ value: 0.25 }, 0.25, { value: 0.25 }, 0.25]).shaderOverrides[1].sum.glsl,
+    /return _hydra_sum\(_hydra_node_0\(_st\), vec4\(0\.25, 0\.25, 0\.25, 0\.25\)\);/)
+  assert.throws(() => override([{ value: Number.POSITIVE_INFINITY }, 0.25, 0.25, 0.25]),
+    /Hydra input 'scale' of effect 'sum' expects a finite number at component 0/)
   // A four-component array fills the constructor component by component.
   assert.match(override([0.25, 0.25, 0.25, 0.25]).shaderOverrides[1].sum.glsl,
     /return _hydra_sum\(_hydra_node_0\(_st\), vec4\(0\.25, 0\.25, 0\.25, 0\.25\)\);/)

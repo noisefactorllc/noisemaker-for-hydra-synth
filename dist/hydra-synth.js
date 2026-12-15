@@ -1993,6 +1993,9 @@ ${tmpl.body(fnName, callArgs, sampler1, sampler2)}
     error.hydraInputError = true;
     return error;
   }
+  function unwrapValue(value) {
+    return value && typeof value === "object" && "value" in value ? value.value : value;
+  }
   function isDynamicInput(value) {
     return Boolean(value && typeof value === "object" && ["Oscillator", "Midi", "Audio"].includes(value.type || value._ast?.type));
   }
@@ -2008,7 +2011,7 @@ ${tmpl.body(fnName, callArgs, sampler1, sampler2)}
       bindingTypes[uniform] = type;
       return uniform;
     }
-    const resolved = value && typeof value === "object" && "value" in value ? value.value : value;
+    const resolved = unwrapValue(value);
     if (typeof resolved === "number" && Number.isFinite(resolved)) {
       const str = Object.is(resolved, -0) ? "-0.0" : String(resolved);
       const floatLiteral = !str.includes(".") && !str.includes("e") && !str.includes("E") ? `${str}.0` : str;
@@ -2039,7 +2042,8 @@ ${tmpl.body(fnName, callArgs, sampler1, sampler2)}
       }
       resolved.forEach((item, index) => {
         if (isDynamicInput(item)) return;
-        if (typeof item !== "number" || !Number.isFinite(item)) {
+        const component = unwrapValue(item);
+        if (typeof component !== "number" || !Number.isFinite(component)) {
           const error = new Error(
             `Hydra input '${input.name}' of effect '${effectName2}' expects a finite number at component ${index}; got ${JSON.stringify(item)}`
           );
