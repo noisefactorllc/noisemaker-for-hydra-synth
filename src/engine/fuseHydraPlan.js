@@ -340,18 +340,29 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
     const finalTemp = writeStep?.from
     const output = plan.write?.name || writeStep?.args?.tex?.name
 
+    // Every non-write step that references an output surface reads that
+    // surface's prior contents, whether the step is a Hydra effect, a
+    // builtin `_read`, or a native step the fusion declines. `hydra.prev`
+    // carries no arguments and reads the chain's own output surface
+    // implicitly.
+    const readSurfaces = new Set()
     for (const step of chain) {
       if (step.op === '_write') continue
       for (const value of Object.values(step.args || {})) {
-        if (value?.kind === 'output' && !demotedSurfaces.has(value.name)) {
-          retainSurfaces.push(value.name)
-        }
+        if (value?.kind !== 'output') continue
+        readSurfaces.add(value.name)
+        if (!demotedSurfaces.has(value.name)) retainSurfaces.push(value.name)
       }
       if (output && effectName(step) === 'prev') {
-        preserveSurfaces.push(output)
+        readSurfaces.add(output)
         if (!demotedSurfaces.has(output)) retainSurfaces.push(output)
       }
     }
+
+    // Preserve a write target only when this plan reads its prior contents.
+    // Preserving an unread target pins its pre-existing format on WebGPU and
+    // blocks the rgba8 promotion of a downstream native output.
+    if (output && readSurfaces.has(output)) preserveSurfaces.push(output)
 
     if (finalTemp == null || !output) continue
 
@@ -365,32 +376,17 @@ export function buildHydraShaderOverrides(compiled, promotedSurfaces = null) {
       outputSurfaces.push(output)
       effectivePromoted.add(output)
       demotedSurfaces.delete(output)
-      for (const step of steps.values()) {
-        const name = effectName(step)
-        if (!name) continue
-        for (const value of Object.values(step.args || {})) {
-          if (value?.kind === 'output') {
-            if (value.name === output) preserveSurfaces.push(output)
-          }
-        }
-      }
     } else if (output) {
       // Downstream-format parity: a plan whose final node is native (engine
       // or builtin) but whose inputs read a Hydra-promoted surface must not
       // have its write target fall back to the engine-default rgba16f — the
       // fp16 write quantization would corrupt Hydra-produced values before
       // the 8-bit readback (the hydra_to_native_read_surface residual).
-      // Promote the write target and preserve its contents across the
-      // format migration.
-      const readsPromotedSurface = (plan.chain || []).some(step =>
-        step.op !== '_write' &&
-        Object.values(step.args || {}).some(value =>
-          value?.kind === 'output' && effectivePromoted.has(value.name)))
+      // Promote the write target; preservation is decided above from the
+      // surfaces this plan actually reads.
+      const readsPromotedSurface = [...readSurfaces].some(name => effectivePromoted.has(name))
       if (readsPromotedSurface) {
-        if (!outputSurfaces.includes(output)) {
-          outputSurfaces.push(output)
-          preserveSurfaces.push(output)
-        }
+        if (!outputSurfaces.includes(output)) outputSurfaces.push(output)
         effectivePromoted.add(output)
         demotedSurfaces.delete(output)
       } else {

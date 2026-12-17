@@ -295,7 +295,7 @@ test('promotes the write target of a native plan that consumes a Hydra-promoted 
   const result = buildHydraShaderOverrides(compiled, new Map([['o1', {}]]))
   assert.deepEqual(result.shaderOverrides, {})
   assert.deepEqual(result.outputSurfaces, ['o0'])
-  assert.deepEqual(result.preserveSurfaces, ['o0'])
+  assert.equal(result.preserveSurfaces, undefined, 'an unread promoted write target o0 must not be preserved')
   assert.deepEqual(result.retainSurfaces, ['o1'])
 })
 
@@ -2512,7 +2512,7 @@ test('buildHydraShaderOverrides promotes downstream native targets in the same c
   }
   const fresh = buildHydraShaderOverrides(freshMulti, null)
   assert.deepEqual(fresh.outputSurfaces, ['o0', 'o1'], 'same-compile native consumer of Hydra o0 must promote o1')
-  assert.deepEqual(fresh.preserveSurfaces, ['o1'], 'promoted downstream native target o1 must be preserved')
+  assert.equal(fresh.preserveSurfaces, undefined, 'an unread downstream native target o1 must not be preserved')
 
   // 2. Demoted-source recompile: o0 was previously Hydra-promoted, now overwritten by native synth.solid,
   // and plan 2 reads o0 natively into o1. Neither o0 nor o1 should be promoted.
@@ -2870,3 +2870,193 @@ test('native overwrite followed by native read retires Hydra promotion across in
   assert.equal(h3.formats().o0, 'rgba8', 'prev feedback must preserve Hydra promotion')
 })
 
+
+function surfaceEnvironment({ backend = 'WebGL2', surfaces = ['o0', 'o1'], initialFormats = {} } = {}) {
+  const textures = new Map()
+  for (const surface of surfaces) {
+    const format = initialFormats[surface] || 'rgba16f'
+    textures.set(`global_${surface}_read`, { format, width: 4, height: 4, value: `prior-${surface}` })
+    textures.set(`global_${surface}_write`, { format, width: 4, height: 4, value: null })
+  }
+  const pipeline = {
+    graph: { textures: new Map(), passes: [] },
+    surfaces: new Map(surfaces.map(surface => [surface, {
+      read: `global_${surface}_read`,
+      write: `global_${surface}_write`
+    }])),
+    backend: {
+      getName: () => backend,
+      textures,
+      createTexture(name, spec) {
+        textures.set(name, { ...spec, value: null })
+      },
+      copyTexture(src, dst) {
+        const from = textures.get(src)
+        const to = textures.get(dst)
+        if (from && to) to.value = from.value
+      },
+      destroyTexture(name) {
+        textures.delete(name)
+      }
+    },
+    createSurfaces() {
+      for (const surface of surfaces) {
+        const format = this.graph.textures.get(`global_${surface}`)?.format || 'rgba16f'
+        const read = `global_${surface}_read`
+        const write = `global_${surface}_write`
+        const existing = textures.get(read)
+        if (!existing || existing.format !== format) {
+          textures.set(read, { format, width: 4, height: 4, value: null })
+          textures.set(write, { format, width: 4, height: 4, value: null })
+          this.surfaces.set(surface, { read, write })
+        }
+      }
+    }
+  }
+  const formats = () => Object.fromEntries(
+    surfaces.map(surface => [surface, textures.get(`global_${surface}_read`)?.format]))
+  const values = () => Object.fromEntries(
+    surfaces.map(surface => [surface, textures.get(`global_${surface}_read`)?.value]))
+  const specs = () => Object.fromEntries(
+    surfaces.map(surface => [surface, pipeline.graph.textures.get(`global_${surface}`)?.format]))
+  return { pipeline, textures, formats, values, specs }
+}
+
+function surfaceEngine(plans, environment) {
+  class CanvasRenderer {
+    constructor() {
+      this.pipeline = null
+    }
+    async compile() {
+      if (!this.pipeline) this.pipeline = environment.pipeline
+      this.pipeline.graph.textures = new Map()
+      this.pipeline.createSurfaces()
+      return this.pipeline
+    }
+  }
+  return { CanvasRenderer, compile(source) { return plans[source] } }
+}
+
+const SURFACE_PLANS = {
+  HYDRA_O0: compiledPlan([{ op: 'hydra.gradient', args: { speed: 0 }, from: null, temp: 0 }], 'o0'),
+  READ_O1: compiledPlan([{
+    op: '_read',
+    args: { tex: { kind: 'output', name: 'o0' } },
+    from: null,
+    temp: 0,
+    builtin: true
+  }], 'o1'),
+  NATIVE_READ_O1: compiledPlan([{
+    op: 'filter.blur',
+    args: { tex: { kind: 'output', name: 'o0' } },
+    from: null,
+    temp: 0
+  }], 'o1'),
+  SELF_BUILTIN: compiledPlan([
+    { op: '_read', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0, builtin: true },
+    { op: 'hydra.invert', args: { amount: 1 }, from: 0, temp: 1 }
+  ], 'o0'),
+  SELF_NATIVE: compiledPlan([
+    { op: 'filter.blur', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0 },
+    { op: 'hydra.invert', args: { amount: 1 }, from: 0, temp: 1 }
+  ], 'o0')
+}
+
+test('promotes an unread downstream write target of a Hydra-promoted surface to rgba8 on WebGPU', async () => {
+  const plans = { HYDRA_O0: SURFACE_PLANS.HYDRA_O0, READ_O1: SURFACE_PLANS.READ_O1 }
+  const environment = surfaceEnvironment({ backend: 'WebGPU' })
+  const engine = surfaceEngine(plans, environment)
+  installHydraCompiler(engine)
+  const renderer = new engine.CanvasRenderer()
+
+  await renderer.compile('HYDRA_O0')
+  await renderer.compile('READ_O1')
+
+  const compiled = { plans: [...SURFACE_PLANS.HYDRA_O0.plans, ...SURFACE_PLANS.READ_O1.plans] }
+  const planner = buildHydraShaderOverrides(compiled, new Map([['o0', { format: 'rgba8' }]]))
+  assert.deepEqual(planner.outputSurfaces, ['o0', 'o1'], 'unread downstream target o1 must be promoted')
+  assert.equal(planner.preserveSurfaces, undefined, 'unread downstream target o1 must not be preserved')
+
+  assert.deepEqual(environment.formats(), { o0: 'rgba8', o1: 'rgba8' }, 'WebGPU must promote o1 on compile')
+  assert.deepEqual(environment.specs(), { o0: 'rgba8', o1: 'rgba8' }, 'WebGPU graph specs must promote o1 on compile')
+
+  // A downstream plan that reads its own destination still preserves it.
+  const readModifyWrite = buildHydraShaderOverrides({
+    plans: [
+      ...SURFACE_PLANS.HYDRA_O0.plans,
+      ...compiledPlan([
+        { op: '_read', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0, builtin: true },
+        { op: 'filter.blur', args: { tex: { kind: 'output', name: 'o1' } }, from: 0, temp: 1 }
+      ], 'o1').plans
+    ]
+  }, new Map([['o0', { format: 'rgba8' }]]))
+  assert.deepEqual(
+    readModifyWrite.preserveSurfaces,
+    ['o1'],
+    'a downstream plan that reads its own destination must preserve it'
+  )
+
+  // Recompile from rgba16f destinations: o1 must migrate to rgba8 again.
+  environment.textures.set('global_o0_read', { format: 'rgba16f', width: 4, height: 4, value: 'prior-o0' })
+  environment.textures.set('global_o1_read', { format: 'rgba16f', width: 4, height: 4, value: 'prior-o1' })
+  await renderer.compile('READ_O1')
+  assert.deepEqual(environment.formats(), { o0: 'rgba8', o1: 'rgba8' }, 'WebGPU must promote o1 on recompile')
+  assert.deepEqual(environment.specs(), { o0: 'rgba8', o1: 'rgba8' }, 'WebGPU graph specs must promote o1 on recompile')
+})
+
+test('promotes an unread downstream target read natively from a Hydra-promoted surface on WebGPU', async () => {
+  const plans = { HYDRA_O0: SURFACE_PLANS.HYDRA_O0, NATIVE_READ_O1: SURFACE_PLANS.NATIVE_READ_O1 }
+  const environment = surfaceEnvironment({ backend: 'WebGPU' })
+  const engine = surfaceEngine(plans, environment)
+  installHydraCompiler(engine)
+  const renderer = new engine.CanvasRenderer()
+
+  await renderer.compile('HYDRA_O0')
+  await renderer.compile('NATIVE_READ_O1')
+
+  const planner = buildHydraShaderOverrides(
+    { plans: [...SURFACE_PLANS.HYDRA_O0.plans, ...SURFACE_PLANS.NATIVE_READ_O1.plans] },
+    new Map([['o0', { format: 'rgba8' }]])
+  )
+  assert.deepEqual(planner.outputSurfaces, ['o0', 'o1'])
+  assert.equal(planner.preserveSurfaces, undefined, 'o1 is never read and must not be preserved')
+  assert.deepEqual(environment.formats(), { o0: 'rgba8', o1: 'rgba8' })
+})
+
+test('preserves a Hydra output read through a builtin _read step during format migration', async () => {
+  const plans = { SELF_BUILTIN: SURFACE_PLANS.SELF_BUILTIN }
+  const planner = buildHydraShaderOverrides(plans.SELF_BUILTIN, new Map([['o0', { format: 'rgba16f' }]]))
+  assert.deepEqual(planner.outputSurfaces, ['o0'])
+  assert.deepEqual(planner.preserveSurfaces, ['o0'], 'builtin _read of the write target must preserve it')
+
+  const webgl = surfaceEnvironment({ backend: 'WebGL2', surfaces: ['o0'], initialFormats: { o0: 'rgba16f' } })
+  webgl.textures.get('global_o0_read').value = 'NATIVE_IMAGE'
+  const webglEngine = surfaceEngine(plans, webgl)
+  installHydraCompiler(webglEngine)
+  await new webglEngine.CanvasRenderer().compile('SELF_BUILTIN')
+  assert.deepEqual(webgl.formats(), { o0: 'rgba8' }, 'WebGL2 must promote the migrated surface')
+  assert.deepEqual(webgl.values(), { o0: 'NATIVE_IMAGE' }, 'WebGL2 migration must restore the backed-up contents')
+
+  const webgpu = surfaceEnvironment({ backend: 'WebGPU', surfaces: ['o0'], initialFormats: { o0: 'rgba16f' } })
+  webgpu.textures.get('global_o0_read').value = 'NATIVE_IMAGE'
+  const webgpuEngine = surfaceEngine(plans, webgpu)
+  installHydraCompiler(webgpuEngine)
+  await new webgpuEngine.CanvasRenderer().compile('SELF_BUILTIN')
+  assert.deepEqual(webgpu.formats(), { o0: 'rgba16f' }, 'WebGPU must retain the preserved format')
+  assert.deepEqual(webgpu.values(), { o0: 'NATIVE_IMAGE' }, 'WebGPU must retain the preserved contents')
+})
+
+test('preserves a Hydra output read through a native step during format migration', async () => {
+  const plans = { SELF_NATIVE: SURFACE_PLANS.SELF_NATIVE }
+  const planner = buildHydraShaderOverrides(plans.SELF_NATIVE, new Map([['o0', { format: 'rgba16f' }]]))
+  assert.deepEqual(planner.outputSurfaces, ['o0'])
+  assert.deepEqual(planner.preserveSurfaces, ['o0'], 'native read of the write target must preserve it')
+
+  const webgl = surfaceEnvironment({ backend: 'WebGL2', surfaces: ['o0'], initialFormats: { o0: 'rgba16f' } })
+  webgl.textures.get('global_o0_read').value = 'NATIVE_IMAGE'
+  const webglEngine = surfaceEngine(plans, webgl)
+  installHydraCompiler(webglEngine)
+  await new webglEngine.CanvasRenderer().compile('SELF_NATIVE')
+  assert.deepEqual(webgl.formats(), { o0: 'rgba8' })
+  assert.deepEqual(webgl.values(), { o0: 'NATIVE_IMAGE' })
+})
